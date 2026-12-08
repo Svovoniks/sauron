@@ -4,8 +4,7 @@ import {
   mergeBackup,
   removeConnection,
   removeItem,
-  reorderConnections,
-  reorderGroups,
+  moveTab,
   reorderItems,
   setActiveConnection,
   toBackupFile,
@@ -85,7 +84,7 @@ export function useAppData(notify: Notify) {
 
   useEffect(() => {
     if (loaded) schedule("connections");
-  }, [loaded, data.connections, data.groups, data.activeConnectionId, schedule]);
+  }, [loaded, data.connections, data.groups, data.activeConnectionId, data.tabOrder, schedule]);
   useEffect(() => {
     if (loaded) schedule("queries");
   }, [loaded, data.queries, schedule]);
@@ -128,10 +127,8 @@ export function useAppData(notify: Notify) {
   }, []);
 
   const selectConnection = useCallback((id: string) => setData((d) => setActiveConnection(d, id)), []);
-  const moveConnection = useCallback(
-    (fromId: string, toId: string) => setData((d) => reorderConnections(d, fromId, toId)),
-    [],
-  );
+  /** Moves a connection or group tab to the place of another. */
+  const moveConnectionTab = useCallback((fromId: string, toId: string) => setData((d) => moveTab(d, fromId, toId)), []);
 
   // --- groups ------------------------------------------------------------------------------
   /** Returns the group id. */
@@ -142,7 +139,6 @@ export function useAppData(notify: Notify) {
   }, []);
   /** Removes the group and its saved queries / results; its connections stay. */
   const deleteGroup = useCallback((id: string) => setData((current) => removeConnection(current, id)), []);
-  const moveGroup = useCallback((fromId: string, toId: string) => setData((d) => reorderGroups(d, fromId, toId)), []);
 
   // --- saved queries / results ---------------------------------------------------------------
   const addQuery = useCallback(
@@ -215,10 +211,9 @@ export function useAppData(notify: Notify) {
     saveConnection,
     deleteConnection,
     selectConnection,
-    moveConnection,
+    moveConnectionTab,
     saveGroup,
     deleteGroup,
-    moveGroup,
     addQuery,
     removeQuery,
     overwriteQuery,

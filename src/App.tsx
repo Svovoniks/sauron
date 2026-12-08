@@ -39,7 +39,7 @@ import { useSettings } from "./hooks/useSettings";
 import { useUpdater } from "./hooks/useUpdater";
 import { useSqlEditor, type RunKind } from "./hooks/useSqlEditor";
 import { useWorkspace, type RunRequest, type RunSummary } from "./hooks/useWorkspace";
-import { itemsOf } from "./lib/appDataOps";
+import { itemsOf, orderTabs } from "./lib/appDataOps";
 import {
   displayText,
   isKafkaText,
@@ -210,7 +210,8 @@ export default function App() {
     if (!tab.savedQueryId || !tab.savedScope) return null;
     return itemsOf(data, "queries", tab.savedScope).find((q) => q.id === tab.savedQueryId)?.query ?? null;
   };
-  const targets = useMemo(() => [...data.connections, ...data.groups], [data.connections, data.groups]);
+  /** Connections and groups in tab bar order. */
+  const targets = useMemo((): Target[] => orderTabs(data.connections, data.groups, data.tabOrder), [data.connections, data.groups, data.tabOrder]);
   const ws = useWorkspace({
     ready: appData.loaded && settingsStore.settled,
     targets,
@@ -316,6 +317,8 @@ export default function App() {
   connectionsRef.current = data.connections;
   const groupsRef = useRef(data.groups);
   groupsRef.current = data.groups;
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
 
   const editorTheme = useMemo(
     () => monacoTheme(settings.theme, settingsStore.appearance, accentOverride(settings.accent)),
@@ -1021,27 +1024,30 @@ export default function App() {
       { id: "a-update", group: "Actions", icon: I.download, label: "Check for updates", run: checkUpdateNow },
       { id: "a-settings", group: "Actions", icon: I.gear, label: "Open settings", kbd: comboText(k.settings), run: () => openSettings() },
     ];
-    data.connections.forEach((connection, index) =>
-      items.push({
-        id: `c-${connection.id}`,
-        group: "Connections",
-        icon: connection.read_only ? I.lock : I.db,
-        label: connection.name || "Unnamed",
-        sub: `${DB_TYPE_LABEL[connection.db_type]} · ${connection.host}`,
-        kbd: index < 9 ? comboText(`Mod+${index + 1}`) : undefined,
-        run: () => selectConnectionTab(connection),
-      }),
-    );
-    data.groups.forEach((group) =>
-      items.push({
-        id: `g-${group.id}`,
-        group: "Connections",
-        icon: I.db,
-        label: group.name || "Unnamed",
-        sub: `group · ${group.members.map((m) => data.connections.find((c) => c.id === m.connectionId)?.name ?? "?").join(", ")}`,
-        run: () => selectGroupTab(group),
-      }),
-    );
+    targets.forEach((target, index) => {
+      const kbd = index < 9 ? comboText(`Mod+${index + 1}`) : undefined;
+      if (isGroup(target)) {
+        items.push({
+          id: `g-${target.id}`,
+          group: "Connections",
+          icon: I.db,
+          label: target.name || "Unnamed",
+          sub: `group · ${target.members.map((m) => data.connections.find((c) => c.id === m.connectionId)?.name ?? "?").join(", ")}`,
+          kbd,
+          run: () => selectGroupTab(target),
+        });
+      } else {
+        items.push({
+          id: `c-${target.id}`,
+          group: "Connections",
+          icon: target.read_only ? I.lock : I.db,
+          label: target.name || "Unnamed",
+          sub: `${DB_TYPE_LABEL[target.db_type]} · ${target.host}`,
+          kbd,
+          run: () => selectConnectionTab(target),
+        });
+      }
+    });
     ws.tabs.forEach((tab) =>
       items.push({ id: `t-${tab.id}`, group: "Tabs", icon: I.file, label: tab.name, sub: displayText(tabText(tab)).replace(/\s+/g, " ").slice(0, 80), mono: true, run: () => selectTab(tab.id) }),
     );
@@ -1117,9 +1123,9 @@ export default function App() {
       return handled();
     }
     if (mod && !event.shiftKey && !event.altKey && /^[1-9]$/.test(event.key)) {
-      const connection = connectionsRef.current[Number(event.key) - 1];
-      if (!connection) return false;
-      selectConnectionTab(connection);
+      const target = targetsRef.current[Number(event.key) - 1];
+      if (!target) return false;
+      selectTarget(target);
       return handled();
     }
     if (mod && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
@@ -1377,13 +1383,13 @@ export default function App() {
         activeConnectionId={activeTargetId}
         connections={data.connections}
         groups={data.groups}
+        tabs={targets}
         onAddGroup={() => setGroupModal({ group: emptyGroup(), isEditing: false })}
         onEditGroup={(group) => setGroupModal({ group, isEditing: true })}
         onDuplicateGroup={duplicateGroup}
         onDeleteGroup={(group) => setPendingDelete({ type: "group", item: group })}
         onTestGroup={testGroup}
         onSelectGroup={selectGroupTab}
-        onReorderGroups={appData.moveGroup}
         highlightProd={settings.highlightProd}
         onAddConnection={() => addConnection()}
         onAddFromUrl={() => addConnection(true)}
@@ -1394,7 +1400,7 @@ export default function App() {
         onExportConnections={() => setShowExportModal(true)}
         onImportConnections={() => void importConnections()}
         onOpenSettings={() => openSettings()}
-        onReorderConnections={appData.moveConnection}
+        onReorderTabs={appData.moveConnectionTab}
         onSelectTab={selectConnectionTab}
         onSetEnv={(connection, env: Env) => patchConnection(connection, { env })}
         onTestConnection={(connection) => void testConnectionFromMenu(connection)}

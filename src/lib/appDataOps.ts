@@ -85,6 +85,7 @@ export function removeConnection(data: AppData, id: string): AppData {
     connections,
     groups,
     activeConnectionId: stillActive ? data.activeConnectionId : (connections[0]?.id ?? null),
+    tabOrder: data.tabOrder.filter((tabId) => tabId !== id),
     queries,
     results,
   };
@@ -96,11 +97,6 @@ export function upsertGroup(data: AppData, group: ConnectionGroup): AppData {
   return { ...data, groups };
 }
 
-export function reorderGroups(data: AppData, fromId: string, toId: string): AppData {
-  const groups = reorderById(data.groups, fromId, toId);
-  return groups === data.groups ? data : { ...data, groups };
-}
-
 /** Groups that contain this connection. */
 export const groupsWith = (data: AppData, connectionId: string): ConnectionGroup[] =>
   data.groups.filter((g) => g.members.some((m) => m.connectionId === connectionId));
@@ -110,9 +106,25 @@ export function setActiveConnection(data: AppData, id: string): AppData {
   return { ...data, activeConnectionId: id };
 }
 
-export function reorderConnections(data: AppData, fromId: string, toId: string): AppData {
-  const connections = reorderById(data.connections, fromId, toId);
-  return connections === data.connections ? data : { ...data, connections };
+/** Connections and groups in tab bar order. */
+export function orderTabs<C extends { id: string }, G extends { id: string }>(connections: C[], groups: G[], order: string[]): (C | G)[] {
+  const rank = new Map(order.map((id, index) => [id, index]));
+  const all: (C | G)[] = [...connections, ...groups];
+  return all
+    .map((item, index) => ({ item, key: rank.get(item.id) ?? order.length + index }))
+    .sort((a, b) => a.key - b.key)
+    .map(({ item }) => item);
+}
+
+/** Moves a connection or group tab to the place of another; connections and groups mix freely. */
+export function moveTab(data: AppData, fromId: string, toId: string): AppData {
+  const tabs = orderTabs(data.connections, data.groups, data.tabOrder);
+  const moved = reorderById(tabs, fromId, toId);
+  if (moved === tabs) return data;
+  const at = new Map(moved.map((tab, index) => [tab.id, index]));
+  const byTab = <T extends { id: string }>(items: T[]) => [...items].sort((a, b) => at.get(a.id)! - at.get(b.id)!);
+  // The lists follow the tab order too, so the switcher and the MCP server list them the same way.
+  return { ...data, connections: byTab(data.connections), groups: byTab(data.groups), tabOrder: moved.map((tab) => tab.id) };
 }
 
 // --- backup ------------------------------------------------------------------------------------
@@ -169,6 +181,7 @@ export function mergeBackup(data: AppData, backup: Backup): AppData {
     connections,
     groups,
     activeConnectionId: data.activeConnectionId ?? connections[0]?.id ?? null,
+    tabOrder: data.tabOrder,
     queries: mergeScopes(data.queries, backup.queries),
     results: mergeScopes(data.results, backup.results),
   };

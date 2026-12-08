@@ -70,12 +70,14 @@ export async function loadAppData(): Promise<LoadResult> {
     typeof storedActive === "string" && [...connections, ...groups].some((c) => c.id === storedActive)
       ? storedActive
       : (connections[0]?.id ?? null);
+  const tabOrder = Array.isArray(connectionsFile.tabOrder) ? connectionsFile.tabOrder.filter((id): id is string => typeof id === "string") : [];
 
   return {
     data: {
       connections,
       groups,
       activeConnectionId,
+      tabOrder,
       queries: normalizeQueriesByScope(asRecord(rawQueries).byScope),
       results: normalizeResultsByScope(asRecord(rawResults).byScope),
     },
@@ -101,6 +103,7 @@ async function migrateLegacyStorage(messages: LoadResult["messages"]): Promise<A
     connections: legacy.connections,
     groups: [],
     activeConnectionId: legacy.activeConnectionId,
+    tabOrder: [],
     queries: legacy.queries,
     results: legacy.results,
   };
@@ -135,7 +138,7 @@ export function serializeSlice(name: SliceName, data: AppData): string {
   switch (name) {
     case "connections":
       return JSON.stringify(
-        { version: VERSION, activeConnectionId: data.activeConnectionId, connections: data.connections, groups: data.groups },
+        { version: VERSION, activeConnectionId: data.activeConnectionId, connections: data.connections, groups: data.groups, tabOrder: data.tabOrder },
         null,
         2,
       );

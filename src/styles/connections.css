@@ -83,13 +83,43 @@
   border-color: color-mix(in srgb, var(--err) 50%, transparent);
 }
 
-.conn-tab.dragging {
-  opacity: 0.4;
+/* Reordering: the other tabs slide aside, the dragged one follows the pointer above them. */
+.connection-tabs.sorting {
+  user-select: none;
+  cursor: grabbing;
 }
 
-.conn-tab.drop-target {
-  border-color: rgba(var(--accent-rgb), 0.85);
-  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.25);
+.connection-tabs.sorting .conn-tab {
+  transition: transform 0.2s cubic-bezier(0.2, 0, 0, 1), background 0.15s ease, color 0.15s ease;
+}
+
+.connection-tabs.sorting .conn-tab.dragging {
+  z-index: 2;
+  cursor: grabbing;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(var(--accent-rgb), 0.35);
+  color: var(--text-strong);
+}
+
+.connection-tabs.sorting .conn-tab.dragging:not(.active) {
+  background: color-mix(in srgb, var(--fill) 85%, var(--accent) 15%);
+  border-color: rgba(var(--accent-rgb), 0.6);
+}
+
+.connection-tabs.settling .conn-tab.dragging {
+  transition: transform 0.16s cubic-bezier(0.2, 0, 0, 1), box-shadow 0.16s ease;
+  box-shadow: none;
+}
+
+.connection-tabs.sorting .conn-tab button {
+  cursor: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .connection-tabs.sorting .conn-tab,
+  .connection-tabs.settling .conn-tab.dragging {
+    transition: none;
+  }
 }
 
 .conn-tab-main {

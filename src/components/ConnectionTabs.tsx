@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { ConnStatus } from "../hooks/useConnectionStatus";
+import { useSortableTabs } from "../hooks/useSortableTabs";
 import { comboText, isMac } from "../lib/settings";
 import { DB_TYPE_LABEL, ENV_LABEL, ENVS, type Connection, type ConnectionGroup, type Env } from "../types/app";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
@@ -9,6 +10,8 @@ import { WindowControls } from "./WindowControls";
 interface ConnectionTabsProps {
   connections: Connection[];
   groups: ConnectionGroup[];
+  /** Connections and groups in tab bar order. */
+  tabs: (Connection | ConnectionGroup)[];
   /** Id of the active connection or group. */
   activeConnectionId: string | null;
   statusOf: (id: string) => ConnStatus;
@@ -24,14 +27,14 @@ interface ConnectionTabsProps {
   onSetEnv: (connection: Connection, env: Env) => void;
   onToggleReadOnly: (connection: Connection) => void;
   onSelectTab: (connection: Connection) => void;
-  onReorderConnections: (fromId: string, toId: string) => void;
   onAddGroup: () => void;
   onEditGroup: (group: ConnectionGroup) => void;
   onDuplicateGroup: (group: ConnectionGroup) => void;
   onDeleteGroup: (group: ConnectionGroup) => void;
   onTestGroup: (group: ConnectionGroup) => void;
   onSelectGroup: (group: ConnectionGroup) => void;
-  onReorderGroups: (fromId: string, toId: string) => void;
+  /** Moves a connection or group tab to the place of another. */
+  onReorderTabs: (fromId: string, toId: string) => void;
   onImportConnections: () => void;
   onExportConnections: () => void;
   onOpenSettings: () => void;
@@ -41,6 +44,8 @@ interface ConnectionTabsProps {
 // Kafka has no database, and its user is optional (plaintext clusters need none).
 const isConnectionIncomplete = (c: Connection) =>
   !c.name.trim() || !c.host.trim() || !c.port.trim() || (c.db_type !== "kafka" && (!c.database.trim() || !c.username.trim()));
+
+const isGroup = (tab: Connection | ConnectionGroup): tab is ConnectionGroup => "members" in tab;
 
 const STATUS_TEXT = { ok: "Connected", err: "Last attempt failed", checking: "Checking…", "": "Not connected yet" } as const;
 
@@ -59,8 +64,7 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
   const { connections, groups, activeConnectionId, statusOf, highlightProd } = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const switcherRef = useRef<HTMLButtonElement | null>(null);
-  const [dragging, setDragging] = useState<string | null>(null);
-  const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const sort = useSortableTabs(containerRef, props.onReorderTabs);
   const [menu, setMenu] = useState<OpenMenu | null>(null);
 
   const connectionMenu = (connection: Connection, x: number, y: number): OpenMenu => {
@@ -118,29 +122,33 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
       y: rect.bottom + 6,
       items: [
         { type: "label", text: "Switch connection" },
-        ...connections.map((connection, index): MenuItem => ({
-          label: (
-            <>
-              {connection.name || "Unnamed"} <span className="muted">· {connection.database || connection.host}</span>
-            </>
-          ),
-          icon: connection.read_only ? <LockIcon /> : <DatabaseIcon />,
-          hint: index < 9 ? `${comboText("Mod+" + (index + 1))}` : undefined,
-          checked: connection.id === activeConnectionId,
-          onSelect: () => props.onSelectTab(connection),
-        })),
-        ...(connections.length === 0 ? [{ type: "label", text: "No connections yet" } as MenuItem] : []),
-        ...(groups.length > 0 ? [{ type: "separator" } as MenuItem, { type: "label", text: "Groups" } as MenuItem] : []),
-        ...groups.map((group): MenuItem => ({
-          label: (
-            <>
-              {group.name || "Unnamed"} <span className="muted">· {group.members.length} connections</span>
-            </>
-          ),
-          icon: <LayersIcon />,
-          checked: group.id === activeConnectionId,
-          onSelect: () => props.onSelectGroup(group),
-        })),
+        ...props.tabs.map((tab, index): MenuItem => {
+          const hint = index < 9 ? comboText(`Mod+${index + 1}`) : undefined;
+          if (isGroup(tab))
+            return {
+              label: (
+                <>
+                  {tab.name || "Unnamed"} <span className="muted">· group of {tab.members.length}</span>
+                </>
+              ),
+              icon: <LayersIcon />,
+              hint,
+              checked: tab.id === activeConnectionId,
+              onSelect: () => props.onSelectGroup(tab),
+            };
+          return {
+            label: (
+              <>
+                {tab.name || "Unnamed"} <span className="muted">· {tab.database || tab.host}</span>
+              </>
+            ),
+            icon: tab.read_only ? <LockIcon /> : <DatabaseIcon />,
+            hint,
+            checked: tab.id === activeConnectionId,
+            onSelect: () => props.onSelectTab(tab),
+          };
+        }),
+        ...(props.tabs.length === 0 ? [{ type: "label", text: "No connections yet" } as MenuItem] : []),
       ],
     };
   };
@@ -187,6 +195,49 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
 
   const tabLabel = (connection: Connection): ReactNode => connection.name || "Unnamed";
 
+  const groupTab = (group: ConnectionGroup, index: number) => {
+    const active = group.id === activeConnectionId;
+    const members = group.members.map((m) => connections.find((c) => c.id === m.connectionId)).filter((c): c is Connection => c !== undefined);
+    const prod = highlightProd && members.some((c) => c.env === "prod");
+    return (
+      <div
+        className={`conn-tab group-tab ${active ? "active" : ""} ${members.length === 0 ? "invalid" : ""} ${sort.draggingId === group.id ? "dragging" : ""} ${prod ? "env-prod prod-marked" : "env-none"}`}
+        data-sort-id={group.id}
+        key={group.id}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setMenu(groupMenu(group, event.clientX, event.clientY));
+        }}
+        onPointerDown={(event) => sort.onPointerDown(event, group.id)}
+        style={sort.styleOf(group.id)}
+        title={`Group: ${members.map((c) => c.name || "Unnamed").join(", ") || "no connections"}`}
+      >
+        <button aria-label={`${group.name || "Unnamed"} (group${index < 9 ? `, ${comboText("Mod+" + (index + 1))}` : ""})`} aria-pressed={active} className="conn-tab-main" onClick={() => props.onSelectGroup(group)} type="button">
+          <span className={`conn-dot ${groupStatus(group)}`} />
+          <span className="conn-lock">
+            <LayersIcon size={12} />
+          </span>
+          <span className="conn-name">{group.name || "Unnamed"}</span>
+          <span className="env-tag">{members.length}</span>
+        </button>
+        <button
+          aria-label={`Actions for ${group.name || "Unnamed"}`}
+          className="conn-more"
+          data-menu-anchor
+          onClick={(event) => {
+            event.stopPropagation();
+            const rect = event.currentTarget.getBoundingClientRect();
+            toggleMenu(groupMenu(group, rect.left, rect.bottom + 6));
+          }}
+          title="Group actions"
+          type="button"
+        >
+          <DotsIcon />
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div className="connection-bar" onMouseDown={(event) => event.target === event.currentTarget && props.onWindowDragStart(event)}>
       <button aria-label={`Settings (${comboText(props.settingsShortcut)})`} className="conn-gear" onClick={props.onOpenSettings} title={`Settings (${comboText(props.settingsShortcut)})`} type="button">
@@ -203,7 +254,7 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
         <PlusIcon size={15} />
       </button>
       <div
-        className="connection-tabs"
+        className={`connection-tabs ${sort.sorting ? "sorting" : ""} ${sort.settling ? "settling" : ""}`}
         onWheel={(event) => {
           // A plain mouse wheel scrolls the bar sideways (a trackpad already sends horizontal deltas).
           const bar = event.currentTarget;
@@ -212,39 +263,23 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
         onMouseDown={(event) => event.target === event.currentTarget && props.onWindowDragStart(event)}
         ref={containerRef}
       >
-      {connections.map((connection, index) => {
+      {props.tabs.map((tab, index) => {
+        if (isGroup(tab)) return groupTab(tab, index);
+        const connection = tab;
         const status = statusOf(connection.id);
         const active = connection.id === activeConnectionId;
         const prod = connection.env === "prod" && highlightProd;
         return (
           <div
-            className={`conn-tab ${active ? "active" : ""} ${isConnectionIncomplete(connection) ? "invalid" : ""} ${dragging === connection.id ? "dragging" : ""} ${dropTarget === connection.id ? "drop-target" : ""} env-${connection.env || "none"} ${prod ? "prod-marked" : ""}`}
-            draggable
+            className={`conn-tab ${active ? "active" : ""} ${isConnectionIncomplete(connection) ? "invalid" : ""} ${sort.draggingId === connection.id ? "dragging" : ""} env-${connection.env || "none"} ${prod ? "prod-marked" : ""}`}
+            data-sort-id={connection.id}
             key={connection.id}
             onContextMenu={(event) => {
               event.preventDefault();
               setMenu(connectionMenu(connection, event.clientX, event.clientY));
             }}
-            onDragEnd={() => {
-              setDragging(null);
-              setDropTarget(null);
-            }}
-            onDragOver={(event) => {
-              if (!dragging || !connections.some((c) => c.id === dragging)) return;
-              event.preventDefault();
-              setDropTarget(connection.id);
-            }}
-            onDragStart={(event) => {
-              setDragging(connection.id);
-              event.dataTransfer.effectAllowed = "move";
-              event.dataTransfer.setData("text/plain", connection.id);
-            }}
-            onDrop={(event) => {
-              event.preventDefault();
-              if (dragging && dragging !== connection.id) props.onReorderConnections(dragging, connection.id);
-              setDragging(null);
-              setDropTarget(null);
-            }}
+            onPointerDown={(event) => sort.onPointerDown(event, connection.id)}
+            style={sort.styleOf(connection.id)}
             title={`${connection.host}:${connection.port} · ${connection.database} · ${STATUS_TEXT[status.state]}${status.error ? `: ${status.error.split("\n")[0]}` : ""}`}
           >
             <button
@@ -273,66 +308,6 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
                 toggleMenu(connectionMenu(connection, rect.left, rect.bottom + 6));
               }}
               title="Connection actions"
-              type="button"
-            >
-              <DotsIcon />
-            </button>
-          </div>
-        );
-      })}
-      {groups.map((group) => {
-        const active = group.id === activeConnectionId;
-        const members = group.members.map((m) => connections.find((c) => c.id === m.connectionId)).filter((c): c is Connection => c !== undefined);
-        const prod = highlightProd && members.some((c) => c.env === "prod");
-        return (
-          <div
-            className={`conn-tab group-tab ${active ? "active" : ""} ${members.length === 0 ? "invalid" : ""} ${dragging === group.id ? "dragging" : ""} ${dropTarget === group.id ? "drop-target" : ""} ${prod ? "env-prod prod-marked" : "env-none"}`}
-            draggable
-            key={group.id}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              setMenu(groupMenu(group, event.clientX, event.clientY));
-            }}
-            onDragEnd={() => {
-              setDragging(null);
-              setDropTarget(null);
-            }}
-            onDragOver={(event) => {
-              if (!dragging || !groups.some((g) => g.id === dragging)) return;
-              event.preventDefault();
-              setDropTarget(group.id);
-            }}
-            onDragStart={(event) => {
-              setDragging(group.id);
-              event.dataTransfer.effectAllowed = "move";
-              event.dataTransfer.setData("text/plain", group.id);
-            }}
-            onDrop={(event) => {
-              event.preventDefault();
-              if (dragging && dragging !== group.id && groups.some((g) => g.id === dragging)) props.onReorderGroups(dragging, group.id);
-              setDragging(null);
-              setDropTarget(null);
-            }}
-            title={`Group: ${members.map((c) => c.name || "Unnamed").join(", ") || "no connections"}`}
-          >
-            <button aria-label={`${group.name || "Unnamed"} (group)`} aria-pressed={active} className="conn-tab-main" onClick={() => props.onSelectGroup(group)} type="button">
-              <span className={`conn-dot ${groupStatus(group)}`} />
-              <span className="conn-lock">
-                <LayersIcon size={12} />
-              </span>
-              <span className="conn-name">{group.name || "Unnamed"}</span>
-              <span className="env-tag">{members.length}</span>
-            </button>
-            <button
-              aria-label={`Actions for ${group.name || "Unnamed"}`}
-              className="conn-more"
-              data-menu-anchor
-              onClick={(event) => {
-                event.stopPropagation();
-                const rect = event.currentTarget.getBoundingClientRect();
-                toggleMenu(groupMenu(group, rect.left, rect.bottom + 6));
-              }}
-              title="Group actions"
               type="button"
             >
               <DotsIcon />

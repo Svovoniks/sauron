@@ -4,7 +4,8 @@ import {
   mergeBackup,
   removeConnection,
   removeItem,
-  reorderConnections,
+  moveTab,
+  orderTabs,
   reorderItems,
   setActiveConnection,
   toBackupFile,
@@ -63,8 +64,8 @@ describe("connections", () => {
     const d = upsertConnection(upsertConnection(emptyAppData(), conn("a")), conn("b"));
     expect(setActiveConnection(d, "zzz")).toBe(d);
     expect(setActiveConnection(d, "b").activeConnectionId).toBe("b");
-    expect(reorderConnections(d, "a", "zzz")).toBe(d);
-    expect(reorderConnections(d, "a", "b").connections.map((c) => c.id)).toEqual(["b", "a"]);
+    expect(moveTab(d, "a", "zzz")).toBe(d);
+    expect(moveTab(d, "a", "b").connections.map((c) => c.id)).toEqual(["b", "a"]);
   });
 });
 
@@ -165,6 +166,25 @@ describe("groups", () => {
     expect(withoutG.connections.map((c) => c.id)).toEqual(["a", "b"]);
     expect(withoutG.queries.g).toBeUndefined();
     expect(withoutG.activeConnectionId).toBe("a");
+  });
+
+  test("a group tab can move between and before connections; new tabs go last", () => {
+    let d = upsertConnection(upsertConnection(emptyAppData(), conn("a")), conn("b"));
+    d = upsertGroup(upsertGroup(d, group("g1", "a")), group("g2", "b"));
+    const ids = (x: AppData) => orderTabs(x.connections, x.groups, x.tabOrder).map((t) => t.id);
+    expect(ids(d)).toEqual(["a", "b", "g1", "g2"]);
+
+    d = moveTab(d, "g2", "a");
+    expect(ids(d)).toEqual(["g2", "a", "b", "g1"]);
+    d = moveTab(d, "g1", "b");
+    expect(ids(d)).toEqual(["g2", "a", "g1", "b"]);
+    expect(d.groups.map((g) => g.id)).toEqual(["g2", "g1"]);
+
+    d = upsertConnection(d, conn("c"));
+    expect(ids(d)).toEqual(["g2", "a", "g1", "b", "c"]);
+    d = removeConnection(d, "g2");
+    expect(d.tabOrder).toEqual(["a", "g1", "b"]);
+    expect(ids(d)).toEqual(["a", "g1", "b", "c"]);
   });
 
   test("backup round trip keeps groups and their saved items; members of unknown connections are dropped on merge", () => {

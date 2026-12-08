@@ -172,6 +172,8 @@ export interface AppData {
   groups: ConnectionGroup[];
   /** Id of a connection or of a group. */
   activeConnectionId: string | null;
+  /** Tab bar order of connection and group ids; ids not listed follow, connections first. */
+  tabOrder: string[];
   /** scope (connection id or GLOBAL_SCOPE) -> items */
   queries: Record<string, SavedQuery[]>;
   results: Record<string, SavedResult[]>;
@@ -181,6 +183,7 @@ export const emptyAppData = (): AppData => ({
   connections: [],
   groups: [],
   activeConnectionId: null,
+  tabOrder: [],
   queries: {},
   results: {},
 });
