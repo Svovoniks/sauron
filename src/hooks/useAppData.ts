@@ -5,11 +5,13 @@ import {
   removeConnection,
   removeItem,
   reorderConnections,
+  reorderGroups,
   reorderItems,
   setActiveConnection,
   toBackupFile,
   updateItem,
   upsertConnection,
+  upsertGroup,
 } from "../lib/appDataOps";
 import type { Backup } from "../lib/normalize";
 import { deletePassword, getPassword, savePassword } from "../lib/secrets";
@@ -19,6 +21,7 @@ import {
   type AppData,
   type Connection,
   type ConnectionDraft,
+  type ConnectionGroup,
   type SavedQuery,
   type SavedResult,
 } from "../types/app";
@@ -82,7 +85,7 @@ export function useAppData(notify: Notify) {
 
   useEffect(() => {
     if (loaded) schedule("connections");
-  }, [loaded, data.connections, data.activeConnectionId, schedule]);
+  }, [loaded, data.connections, data.groups, data.activeConnectionId, schedule]);
   useEffect(() => {
     if (loaded) schedule("queries");
   }, [loaded, data.queries, schedule]);
@@ -129,6 +132,17 @@ export function useAppData(notify: Notify) {
     (fromId: string, toId: string) => setData((d) => reorderConnections(d, fromId, toId)),
     [],
   );
+
+  // --- groups ------------------------------------------------------------------------------
+  /** Returns the group id. */
+  const saveGroup = useCallback((group: ConnectionGroup): string => {
+    const saved = { ...group, id: group.id || crypto.randomUUID() };
+    setData((current) => upsertGroup(current, saved));
+    return saved.id;
+  }, []);
+  /** Removes the group and its saved queries / results; its connections stay. */
+  const deleteGroup = useCallback((id: string) => setData((current) => removeConnection(current, id)), []);
+  const moveGroup = useCallback((fromId: string, toId: string) => setData((d) => reorderGroups(d, fromId, toId)), []);
 
   // --- saved queries / results ---------------------------------------------------------------
   const addQuery = useCallback(
@@ -202,6 +216,9 @@ export function useAppData(notify: Notify) {
     deleteConnection,
     selectConnection,
     moveConnection,
+    saveGroup,
+    deleteGroup,
+    moveGroup,
     addQuery,
     removeQuery,
     overwriteQuery,

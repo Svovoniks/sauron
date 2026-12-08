@@ -12,7 +12,8 @@ import {
 import { comboText, matchesCombo, type LoadingAnimation } from "../lib/settings";
 import type { Schema } from "../lib/schema";
 import type { Cell, ColumnMeta, Connection } from "../types/app";
-import { MESSAGES, type QueryTab, type ResultSet, type TabRun } from "../types/workspace";
+import { MESSAGES, type MemberRun, type QueryTab, type ResultSet, type TabRun } from "../types/workspace";
+import { defaultSetIndex, memberRank } from "../lib/groups";
 import { cellText, clipCell } from "../utils/format";
 import { CheckIcon, CloseIcon, InfoIcon, SearchIcon } from "./icons";
 import { RecordInspector } from "./RecordInspector";
@@ -27,6 +28,8 @@ export interface DataViewActions extends ErrorActions {
   onCloseDetail: () => void;
   onLoadMore: () => void;
   onSelectSet: (index: number) => void;
+  /** Group runs: show the result of this member (index into run.group.members). */
+  onSelectMember: (index: number) => void;
   onCancel: () => void;
   onDismissBanner: () => void;
   onRunRestored: () => void;
@@ -37,9 +40,12 @@ export interface DataViewActions extends ErrorActions {
 
 interface DataViewProps {
   tab: QueryTab | null;
+  /** For group runs, the selected member's view of the run (see viewOfRun). */
   run: TabRun | null;
-  /** Connection the tab runs on. */
+  /** Connection the tab runs on; for group runs, the one whose result is shown. */
   connection: Connection | null;
+  /** Name of the connection or group the tab runs on, for the "not run yet" hint. */
+  targetName: string | null;
   schema: Schema | null;
   /** Shown after restoring a query from history. */
   restoredNote: string | null;
@@ -136,6 +142,12 @@ const setSummary = (set: ResultSet): string => {
   return affected ? `${affected[1]} ${affected[2]}` : "ok";
 };
 
+const memberSummary = (member: MemberRun): string => {
+  if (member.error) return member.error === "Query was cancelled" ? "cancelled" : "failed";
+  const set = member.sets[defaultSetIndex(member.sets)];
+  return set ? setSummary(set) : "";
+};
+
 const renderHighlightedText = (text: string, searchTerm: string): ReactNode => {
   if (!searchTerm) return text;
 
@@ -228,6 +240,7 @@ export function DataView({
   tab,
   run,
   connection,
+  targetName,
   schema,
   restoredNote,
   selectedIndex,
@@ -384,7 +397,7 @@ export function DataView({
   };
 
   const renderBody = () => {
-    if (!tab || !run) return <NotRunState connectionName={connection?.name ?? null} name={tab?.name ?? "this tab"} shortcut={executeShortcut} />;
+    if (!tab || !run) return <NotRunState connectionName={targetName} name={tab?.name ?? "this tab"} shortcut={executeShortcut} />;
     if (isRunning) return <RunningState abortShortcut={abortShortcut} animation={prefs.loadingAnimation} onCancel={actions.onCancel} run={run} timeoutSecs={timeoutSecs} />;
     if (run.error) {
       return (
@@ -416,7 +429,7 @@ export function DataView({
       );
     }
     if (result && !hasColumns) return <DoneState elapsedMs={activeSet?.elapsedMs ?? 0} message={result.message ?? "Statement executed"} />;
-    if (!result) return <NotRunState connectionName={connection?.name ?? null} name={tab.name} shortcut={executeShortcut} />;
+    if (!result) return <NotRunState connectionName={targetName} name={tab.name} shortcut={executeShortcut} />;
     return (
       <div className="records-table" ref={recordsTableRef}>
         <table className={usableWidths ? "fixed-columns" : undefined} ref={tableRef}>
@@ -537,6 +550,28 @@ export function DataView({
               )}
             </div>
           </div>
+
+          {run?.group && !isRunning ? (
+            <div aria-label="Result per connection" className="rsets members" role="tablist">
+              {run.group.members.map((member, index) => {
+                const rank = memberRank(member);
+                return (
+                  <button
+                    aria-selected={run.group!.activeMember === index}
+                    className={`rset ${run.group!.activeMember === index ? "active" : ""} ${rank === 1 ? "failed" : rank === 2 ? "empty" : ""}`}
+                    key={member.memberId}
+                    onClick={() => actions.onSelectMember(index)}
+                    role="tab"
+                    title={`${member.connectionName} · ${formatDuration(member.elapsedMs)}`}
+                    type="button"
+                  >
+                    {member.label}
+                    <span className="muted">{memberSummary(member)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
 
           {sets.length > 1 && !isRunning ? (
             <div className="rsets" role="tablist">

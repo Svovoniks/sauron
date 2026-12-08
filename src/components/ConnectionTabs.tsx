@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import type { ConnStatus } from "../hooks/useConnectionStatus";
 import { comboText, isMac } from "../lib/settings";
-import { DB_TYPE_LABEL, ENV_LABEL, ENVS, type Connection, type Env } from "../types/app";
+import { DB_TYPE_LABEL, ENV_LABEL, ENVS, type Connection, type ConnectionGroup, type Env } from "../types/app";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
-import { BoltIcon, ChevronDownIcon, CopyIcon, DatabaseIcon, DotsIcon, DownloadIcon, EditIcon, GearIcon, LinkIcon, LockIcon, PlusIcon, TrashIcon, UploadIcon } from "./icons";
+import { BoltIcon, ChevronDownIcon, CopyIcon, DatabaseIcon, DotsIcon, DownloadIcon, EditIcon, GearIcon, LayersIcon, LinkIcon, LockIcon, PlusIcon, TrashIcon, UploadIcon } from "./icons";
 import { WindowControls } from "./WindowControls";
 
 interface ConnectionTabsProps {
   connections: Connection[];
+  groups: ConnectionGroup[];
+  /** Id of the active connection or group. */
   activeConnectionId: string | null;
   statusOf: (id: string) => ConnStatus;
   highlightProd: boolean;
@@ -23,6 +25,13 @@ interface ConnectionTabsProps {
   onToggleReadOnly: (connection: Connection) => void;
   onSelectTab: (connection: Connection) => void;
   onReorderConnections: (fromId: string, toId: string) => void;
+  onAddGroup: () => void;
+  onEditGroup: (group: ConnectionGroup) => void;
+  onDuplicateGroup: (group: ConnectionGroup) => void;
+  onDeleteGroup: (group: ConnectionGroup) => void;
+  onTestGroup: (group: ConnectionGroup) => void;
+  onSelectGroup: (group: ConnectionGroup) => void;
+  onReorderGroups: (fromId: string, toId: string) => void;
   onImportConnections: () => void;
   onExportConnections: () => void;
   onOpenSettings: () => void;
@@ -47,7 +56,7 @@ interface OpenMenu {
 }
 
 export function ConnectionTabs(props: ConnectionTabsProps) {
-  const { connections, activeConnectionId, statusOf, highlightProd } = props;
+  const { connections, groups, activeConnectionId, statusOf, highlightProd } = props;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const switcherRef = useRef<HTMLButtonElement | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -73,6 +82,33 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
     return { owner: `connection:${connection.id}`, x, y, items };
   };
 
+  const groupMenu = (group: ConnectionGroup, x: number, y: number): OpenMenu => ({
+    owner: `group:${group.id}`,
+    x,
+    y,
+    items: [
+      { type: "label", text: `${group.name || "Unnamed"} · group of ${group.members.length}` },
+      { label: "Edit…", icon: <EditIcon />, onSelect: () => props.onEditGroup(group) },
+      { label: "Duplicate", icon: <CopyIcon />, onSelect: () => props.onDuplicateGroup(group) },
+      { label: "Test connections", icon: <BoltIcon />, onSelect: () => props.onTestGroup(group) },
+      { type: "separator" },
+      ...group.members.map((member): MenuItem => {
+        const connection = connections.find((c) => c.id === member.connectionId);
+        return { label: member.label || connection?.name || "Unnamed", icon: <DatabaseIcon />, hint: connection?.env || undefined, onSelect: () => connection && props.onEditConnection(connection) };
+      }),
+      { type: "separator" },
+      { label: "Delete group…", icon: <TrashIcon />, danger: true, onSelect: () => props.onDeleteGroup(group) },
+    ],
+  });
+
+  /** Green when every member answered, red when one failed. */
+  const groupStatus = (group: ConnectionGroup): string => {
+    const states = group.members.map((m) => statusOf(m.connectionId).state);
+    if (states.includes("err")) return "err";
+    if (states.includes("checking")) return "checking";
+    return states.length > 0 && states.every((s) => s === "ok") ? "ok" : "";
+  };
+
   const switcherMenu = (): OpenMenu | null => {
     const rect = switcherRef.current?.getBoundingClientRect();
     if (!rect) return null;
@@ -94,6 +130,17 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
           onSelect: () => props.onSelectTab(connection),
         })),
         ...(connections.length === 0 ? [{ type: "label", text: "No connections yet" } as MenuItem] : []),
+        ...(groups.length > 0 ? [{ type: "separator" } as MenuItem, { type: "label", text: "Groups" } as MenuItem] : []),
+        ...groups.map((group): MenuItem => ({
+          label: (
+            <>
+              {group.name || "Unnamed"} <span className="muted">· {group.members.length} connections</span>
+            </>
+          ),
+          icon: <LayersIcon />,
+          checked: group.id === activeConnectionId,
+          onSelect: () => props.onSelectGroup(group),
+        })),
       ],
     };
   };
@@ -116,6 +163,7 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
       items: [
         { label: "New connection…", icon: <PlusIcon />, onSelect: props.onAddConnection },
         { label: "Paste connection URL…", icon: <LinkIcon />, onSelect: props.onAddFromUrl },
+        { label: "New connection group…", icon: <LayersIcon />, onSelect: props.onAddGroup },
         { type: "separator" },
         { label: "Import from file…", icon: <UploadIcon />, onSelect: props.onImportConnections },
         { label: "Export…", icon: <DownloadIcon />, onSelect: props.onExportConnections },
@@ -135,7 +183,7 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
     const right = left + tabBox.width;
     if (left - margin < bar.scrollLeft) bar.scrollTo({ left: Math.max(0, left - margin), behavior: "smooth" });
     else if (right + margin > bar.scrollLeft + bar.clientWidth) bar.scrollTo({ left: right + margin - bar.clientWidth, behavior: "smooth" });
-  }, [activeConnectionId, connections.length]);
+  }, [activeConnectionId, connections.length, groups.length]);
 
   const tabLabel = (connection: Connection): ReactNode => connection.name || "Unnamed";
 
@@ -149,6 +197,10 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
         All connections
         <kbd>{comboText("Mod+O")}</kbd>
         <ChevronDownIcon size={12} />
+      </button>
+      {/* Outside the scrolling list so it stays in view however many tabs there are. */}
+      <button aria-label="Add connection" className="conn-add" data-menu-anchor onClick={addMenu} title="Add or import connections" type="button">
+        <PlusIcon size={15} />
       </button>
       <div
         className="connection-tabs"
@@ -178,7 +230,7 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
               setDropTarget(null);
             }}
             onDragOver={(event) => {
-              if (!dragging) return;
+              if (!dragging || !connections.some((c) => c.id === dragging)) return;
               event.preventDefault();
               setDropTarget(connection.id);
             }}
@@ -228,9 +280,66 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
           </div>
         );
       })}
-      <button aria-label="Add connection" className="conn-add" data-menu-anchor onClick={addMenu} title="Add or import connections" type="button">
-        <PlusIcon size={15} />
-      </button>
+      {groups.map((group) => {
+        const active = group.id === activeConnectionId;
+        const members = group.members.map((m) => connections.find((c) => c.id === m.connectionId)).filter((c): c is Connection => c !== undefined);
+        const prod = highlightProd && members.some((c) => c.env === "prod");
+        return (
+          <div
+            className={`conn-tab group-tab ${active ? "active" : ""} ${members.length === 0 ? "invalid" : ""} ${dragging === group.id ? "dragging" : ""} ${dropTarget === group.id ? "drop-target" : ""} ${prod ? "env-prod prod-marked" : "env-none"}`}
+            draggable
+            key={group.id}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              setMenu(groupMenu(group, event.clientX, event.clientY));
+            }}
+            onDragEnd={() => {
+              setDragging(null);
+              setDropTarget(null);
+            }}
+            onDragOver={(event) => {
+              if (!dragging || !groups.some((g) => g.id === dragging)) return;
+              event.preventDefault();
+              setDropTarget(group.id);
+            }}
+            onDragStart={(event) => {
+              setDragging(group.id);
+              event.dataTransfer.effectAllowed = "move";
+              event.dataTransfer.setData("text/plain", group.id);
+            }}
+            onDrop={(event) => {
+              event.preventDefault();
+              if (dragging && dragging !== group.id && groups.some((g) => g.id === dragging)) props.onReorderGroups(dragging, group.id);
+              setDragging(null);
+              setDropTarget(null);
+            }}
+            title={`Group: ${members.map((c) => c.name || "Unnamed").join(", ") || "no connections"}`}
+          >
+            <button aria-label={`${group.name || "Unnamed"} (group)`} aria-pressed={active} className="conn-tab-main" onClick={() => props.onSelectGroup(group)} type="button">
+              <span className={`conn-dot ${groupStatus(group)}`} />
+              <span className="conn-lock">
+                <LayersIcon size={12} />
+              </span>
+              <span className="conn-name">{group.name || "Unnamed"}</span>
+              <span className="env-tag">{members.length}</span>
+            </button>
+            <button
+              aria-label={`Actions for ${group.name || "Unnamed"}`}
+              className="conn-more"
+              data-menu-anchor
+              onClick={(event) => {
+                event.stopPropagation();
+                const rect = event.currentTarget.getBoundingClientRect();
+                toggleMenu(groupMenu(group, rect.left, rect.bottom + 6));
+              }}
+              title="Group actions"
+              type="button"
+            >
+              <DotsIcon />
+            </button>
+          </div>
+        );
+      })}
       </div>
       {isMac() ? null : <WindowControls />}
       {menu ? <ContextMenu items={menu.items} onClose={() => setMenu(null)} x={menu.x} y={menu.y} /> : null}

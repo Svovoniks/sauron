@@ -3,10 +3,12 @@ import { comboText } from "../lib/settings";
 import { formatDuration } from "../lib/history";
 import { DB_TYPE_LABEL, type Connection } from "../types/app";
 import type { TabRun } from "../types/workspace";
-import { ClockIcon, GearIcon, InfoIcon } from "./icons";
+import { ClockIcon, GearIcon, InfoIcon, LayersIcon } from "./icons";
 
 interface StatusBarProps {
   connection: Connection | null;
+  /** Set when the tab runs on a group: shown instead of the connection. */
+  group: { name: string; size: number } | null;
   status: ConnStatus;
   run: TabRun | null;
   rowLimit: number;
@@ -14,7 +16,7 @@ interface StatusBarProps {
   onOpenSettings: (section?: "results" | "connections") => void;
 }
 
-export function StatusBar({ connection, status, run, rowLimit, settingsShortcut, onOpenSettings }: StatusBarProps) {
+export function StatusBar({ connection, group, status, run, rowLimit, settingsShortcut, onOpenSettings }: StatusBarProps) {
   const last = run && run.status === "done" && !run.error && !run.meta ? run.sets[run.sets.length - 1] : null;
   const lastText = last?.result
     ? last.result.columns.length > 0
@@ -25,7 +27,12 @@ export function StatusBar({ connection, status, run, rowLimit, settingsShortcut,
 
   return (
     <div className="status-bar" role="status">
-      {connection ? (
+      {group ? (
+        <span className="item">
+          <LayersIcon size={12} />
+          {group.name || "Unnamed"} · group of {group.size}
+        </span>
+      ) : connection ? (
         <>
           <span className="item">
             <span className={`conn-dot ${status.state}`} />

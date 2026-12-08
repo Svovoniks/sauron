@@ -553,7 +553,7 @@ describe("normalizeBackup", () => {
   });
 
   test("empty array is a valid (empty) backup", () => {
-    expect(normalizeBackup([])).toEqual({ connections: [], legacyPasswords: {}, queries: {}, results: {} });
+    expect(normalizeBackup([])).toEqual({ connections: [], groups: [], legacyPasswords: {}, queries: {}, results: {} });
   });
 
   test("connections without queries / results", () => {

@@ -10,6 +10,7 @@ import {
   toBackupFile,
   updateItem,
   upsertConnection,
+  upsertGroup,
 } from "./appDataOps";
 import { normalizeBackup } from "./normalize";
 import { GLOBAL_SCOPE, emptyAppData, type AppData, type Connection } from "../types/app";
@@ -132,6 +133,7 @@ describe("backup", () => {
     d = addItem(d, "queries", "a", query("mine"));
     const merged = mergeBackup(d, {
       connections: [{ ...conn("a"), name: "from file" }, conn("b")],
+      groups: [],
       legacyPasswords: {},
       queries: { a: [query("theirs")], b: [query("b1")] },
       results: {},
@@ -141,5 +143,39 @@ describe("backup", () => {
     expect(merged.queries.b).toHaveLength(1);
     expect(merged.activeConnectionId).toBe("a");
     expect(d.connections[0].name).toBe("a");
+  });
+});
+
+describe("groups", () => {
+  const group = (id: string, ...connectionIds: string[]) => ({ id, name: id, members: connectionIds.map((c) => ({ id: `${id}-${c}`, connectionId: c, label: "", preprocessors: [] })) });
+
+  test("deleting a connection removes it from groups; deleting a group keeps its connections", () => {
+    let d = upsertConnection(upsertConnection(emptyAppData(), conn("a")), conn("b"));
+    d = upsertGroup(d, group("g", "a", "b", "a"));
+    d = addItem(d, "queries", "g", query("q"));
+    d = setActiveConnection(d, "g");
+    expect(d.activeConnectionId).toBe("g");
+
+    const withoutA = removeConnection(d, "a");
+    expect(withoutA.groups[0].members.map((m) => m.connectionId)).toEqual(["b"]);
+    expect(withoutA.activeConnectionId).toBe("g");
+
+    const withoutG = removeConnection(d, "g");
+    expect(withoutG.groups).toEqual([]);
+    expect(withoutG.connections.map((c) => c.id)).toEqual(["a", "b"]);
+    expect(withoutG.queries.g).toBeUndefined();
+    expect(withoutG.activeConnectionId).toBe("a");
+  });
+
+  test("backup round trip keeps groups and their saved items; members of unknown connections are dropped on merge", () => {
+    let d = upsertConnection(emptyAppData(), conn("a"));
+    d = upsertGroup(d, group("g", "a"));
+    d = addItem(d, "queries", "g", query("q"));
+    const backup = normalizeBackup(JSON.parse(JSON.stringify(toBackupFile(d))))!;
+    expect(backup.groups).toEqual(d.groups);
+    expect(backup.queries.g).toEqual(d.queries.g);
+
+    const merged = mergeBackup(emptyAppData(), { ...backup, connections: [], groups: [group("h", "a", "zzz")] });
+    expect(merged.groups[0].members).toEqual([]);
   });
 });

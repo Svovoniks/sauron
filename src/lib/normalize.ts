@@ -3,6 +3,9 @@ import {
   type Cell,
   type ColumnMeta,
   type Connection,
+  type ConnectionGroup,
+  type GroupMember,
+  type QueryPreprocessor,
   type DbType,
   type Env,
   ENVS,
@@ -121,6 +124,47 @@ function collectConnections(rawList: unknown[]): {
   }
 
   return { connections, legacyPasswords: Object.fromEntries(legacyPasswords), ids };
+}
+
+// --- connection groups -------------------------------------------------------------------------
+
+export function normalizePreprocessor(raw: unknown): QueryPreprocessor | null {
+  if (!isRecord(raw)) return null;
+  switch (raw.kind) {
+    case "schema":
+      return { kind: "schema", schema: str(raw.schema) };
+    case "replace":
+      return { kind: "replace", find: str(raw.find), replace: str(raw.replace) };
+    case "prepend":
+      return { kind: "prepend", sql: str(raw.sql) };
+    default:
+      return null;
+  }
+}
+
+function normalizeGroupMember(raw: unknown): GroupMember | null {
+  if (!isRecord(raw) || str(raw.connectionId) === "") return null;
+  return {
+    id: idOrNew(raw.id),
+    connectionId: str(raw.connectionId),
+    label: str(raw.label),
+    preprocessors: normalizeList(raw.preprocessors, normalizePreprocessor),
+  };
+}
+
+/** Members pointing at connections not in connectionIds are dropped; null keeps them all. */
+export function normalizeGroups(raw: unknown, connectionIds: ReadonlySet<string> | null): ConnectionGroup[] {
+  const groups: ConnectionGroup[] = [];
+  const seen = new Set(connectionIds ?? []);
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!isRecord(item)) continue;
+    let id = idOrNew(item.id);
+    if (seen.has(id)) id = uuid();
+    seen.add(id);
+    const members = normalizeList(item.members, normalizeGroupMember).filter((m) => !connectionIds || connectionIds.has(m.connectionId));
+    groups.push({ id, name: str(item.name), members });
+  }
+  return groups;
 }
 
 // --- saved queries -----------------------------------------------------------------------------
@@ -254,6 +298,7 @@ function addToScope<T>(target: Record<string, T[]>, scope: string, items: T[]) {
 
 export interface Backup {
   connections: Connection[];
+  groups: ConnectionGroup[];
   /** connection id -> password found in the (legacy) file */
   legacyPasswords: Record<string, string>;
   queries: Record<string, SavedQuery[]>;
@@ -266,6 +311,7 @@ function pickScopes<T>(scopes: Record<string, T[]>, allowed: Set<string>): Recor
 
 export function normalizeBackup(raw: unknown): Backup | null {
   let rawConnections: unknown[];
+  let rawGroups: unknown = undefined;
   let rawQueries: unknown = undefined;
   let rawResults: unknown = undefined;
   let globalQueries: unknown[] = [];
@@ -278,6 +324,7 @@ export function normalizeBackup(raw: unknown): Backup | null {
     const gr = Array.isArray(raw.globalResults) ? raw.globalResults : null;
     if (!Array.isArray(raw.connections) && !gq && !gr) return null;
     rawConnections = Array.isArray(raw.connections) ? raw.connections : [];
+    rawGroups = raw.groups;
     rawQueries = raw.queries;
     rawResults = raw.results;
     globalQueries = gq ?? [];
@@ -287,14 +334,16 @@ export function normalizeBackup(raw: unknown): Backup | null {
   }
 
   const { connections, legacyPasswords } = collectConnections(rawConnections);
-  const allowed = new Set<string>([GLOBAL_SCOPE, ...connections.map((c) => c.id)]);
+  // Members may point at connections already in the app: they are checked on merge.
+  const groups = normalizeGroups(rawGroups, null);
+  const allowed = new Set<string>([GLOBAL_SCOPE, ...connections.map((c) => c.id), ...groups.map((g) => g.id)]);
 
   const queries = pickScopes(normalizeQueriesByScope(rawQueries), allowed);
   const results = pickScopes(normalizeResultsByScope(rawResults), allowed);
   addToScope(queries, GLOBAL_SCOPE, normalizeList(globalQueries, normalizeSavedQuery));
   addToScope(results, GLOBAL_SCOPE, normalizeList(globalResults, normalizeSavedResult));
 
-  return { connections, legacyPasswords, queries, results };
+  return { connections, groups, legacyPasswords, queries, results };
 }
 
 // --- legacy localStorage -----------------------------------------------------------------------

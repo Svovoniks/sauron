@@ -12,6 +12,7 @@ import { ConnectionTabs, OPEN_SWITCHER_EVENT } from "./components/ConnectionTabs
 import { ContextMenu, type MenuItem } from "./components/ContextMenu";
 import { DataView } from "./components/DataView";
 import { ExportModal } from "./components/ExportModal";
+import { GroupModal } from "./components/GroupModal";
 import { AgentPanel } from "./components/AgentPanel";
 import { HistoryPanel, normalizeSql } from "./components/HistoryPanel";
 import { KafkaForm } from "./components/KafkaForm";
@@ -52,6 +53,7 @@ import {
   type KafkaForm as KafkaFormValue,
 } from "./lib/kafka";
 import { formatConnectionUrl } from "./lib/connUrl";
+import { emptyGroup, groupProblem, memberSchema, prepareMember } from "./lib/groups";
 import { isMetaCommand, MAX_ROW_LIMIT, testConnection } from "./lib/db/query";
 import { findIdentifier, tokenLengthAt } from "./lib/errors";
 import type { AgentEntry } from "./lib/agentLog";
@@ -69,15 +71,17 @@ import {
   GLOBAL_SCOPE,
   type Connection,
   type ConnectionDraft,
+  type ConnectionGroup,
   type Env,
   type SavedQuery,
   type SavedResult,
 } from "./types/app";
-import { MESSAGES, type QueryTab, type ResultSet } from "./types/workspace";
+import { MESSAGES, viewOfRun, type QueryTab, type ResultSet } from "./types/workspace";
 import packageJson from "../package.json";
 
 type PendingDelete =
   | { type: "connection"; item: Connection }
+  | { type: "group"; item: ConnectionGroup }
   | { type: "query"; item: SavedQuery; scope: string }
   | { type: "result"; item: SavedResult; scope: string };
 
@@ -87,6 +91,10 @@ interface ConnectionModalState {
   hasSavedPassword: boolean | null;
   focusUrl: boolean;
 }
+
+/** What a tab runs on. */
+type Target = Connection | ConnectionGroup;
+const isGroup = (target: Target): target is ConnectionGroup => "members" in target;
 
 /** A bigger file would make the editor sluggish; run huge dumps with psql. */
 const MAX_SQL_FILE_CHARS = 5_000_000;
@@ -149,6 +157,7 @@ export default function App() {
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
 
   const [connectionModal, setConnectionModal] = useState<ConnectionModalState | null>(null);
+  const [groupModal, setGroupModal] = useState<{ group: ConnectionGroup; isEditing: boolean } | null>(null);
   const [savePrompt, setSavePrompt] = useState<SavePrompt | null>(null);
   const [showSaveResultModal, setShowSaveResultModal] = useState(false);
   const [showExportModal, setShowExportModal] = useState(false);
@@ -201,21 +210,29 @@ export default function App() {
     if (!tab.savedQueryId || !tab.savedScope) return null;
     return itemsOf(data, "queries", tab.savedScope).find((q) => q.id === tab.savedQueryId)?.query ?? null;
   };
+  const targets = useMemo(() => [...data.connections, ...data.groups], [data.connections, data.groups]);
   const ws = useWorkspace({
     ready: appData.loaded && settingsStore.settled,
-    connections: data.connections,
+    targets,
     restoreSession: settings.restoreSession,
     savedText: (tab) => savedTextRef.current(tab),
     onRunFinished: (summary) => runFinishedRef.current(summary),
     onError: notifyError,
   });
   const { activeTab } = ws;
-  const activeRun = activeTab ? (ws.runs[activeTab.id] ?? null) : null;
+  /** For group runs, the result of the selected connection (see viewOfRun). */
+  const activeRun = viewOfRun(activeTab ? (ws.runs[activeTab.id] ?? null) : null);
 
+  const activeGroup = useMemo(() => data.groups.find((group) => group.id === activeTab?.connectionId) ?? null, [data.groups, activeTab?.connectionId]);
+  /** The tab's connection; on a group, its first connection (dialect, schema, autocomplete). */
   const activeConnection = useMemo(
-    () => data.connections.find((connection) => connection.id === activeTab?.connectionId) ?? null,
-    [data.connections, activeTab?.connectionId],
+    () => data.connections.find((connection) => connection.id === (activeGroup ? activeGroup.members[0]?.connectionId : activeTab?.connectionId)) ?? null,
+    [data.connections, activeGroup, activeTab?.connectionId],
   );
+  const activeTarget: Target | null = activeGroup ?? activeConnection;
+  /** Id of the tab's connection or group: the scope of local saved items and history. */
+  const activeTargetId = activeGroup?.id ?? activeConnection?.id ?? null;
+  const targetOf = (id: string | null | undefined): Target | null => (id ? (data.connections.find((c) => c.id === id) ?? data.groups.find((g) => g.id === id) ?? null) : null);
   const dbType = activeConnection?.db_type ?? "postgres";
   const isKafka = dbType === "kafka";
   /** The text a tab runs and saves: its SQL, or its Kafka form on a Kafka connection. */
@@ -223,35 +240,38 @@ export default function App() {
   const kafkaForm = useMemo(() => kafkaFormOf(activeTab?.kafka), [activeTab?.kafka]);
   const setKafkaForm = (form: KafkaFormValue) => activeTab && ws.patchTab(activeTab.id, { kafka: serializeKafkaForm(form) });
   const schemaState = schemas.get(activeConnection?.id ?? null);
+  /** On a group, the schema its first connection's preprocessors set. */
+  const groupSchema = activeGroup?.members[0] ? memberSchema(activeGroup.members[0]).split(",")[0].trim().replace(/^"|"$/g, "") : "";
   const defaultSchema = useMemo(() => {
     const schema = schemaState.schema;
-    if (!schema) return "public";
-    if (schema.dbType === "clickhouse") return activeConnection?.database || schema.schemas[0] || "default";
+    if (!schema) return groupSchema || "public";
+    if (schema.dbType === "clickhouse") return groupSchema || activeConnection?.database || schema.schemas[0] || "default";
+    if (groupSchema) return groupSchema;
     return schema.schemas.includes("public") ? "public" : (schema.schemas[0] ?? "public");
-  }, [schemaState.schema, activeConnection?.database]);
+  }, [schemaState.schema, activeConnection?.database, groupSchema]);
 
   // The tab decides which connection is active; keep the persisted "active connection" and the tab in step.
   useEffect(() => {
     if (!ws.initialized || !activeTab) return;
-    const known = data.connections.some((c) => c.id === activeTab.connectionId);
+    const known = targets.some((c) => c.id === activeTab.connectionId);
     if (!known) {
-      const fallback = data.connections.find((c) => c.id === data.activeConnectionId) ?? data.connections[0];
+      const fallback = targets.find((c) => c.id === data.activeConnectionId) ?? data.connections[0];
       if (activeTab.connectionId !== (fallback?.id ?? null)) ws.patchTab(activeTab.id, { connectionId: fallback?.id ?? null });
     } else if (activeTab.connectionId !== data.activeConnectionId && activeTab.connectionId) {
       appData.selectConnection(activeTab.connectionId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws.initialized, activeTab?.id, activeTab?.connectionId, data.connections, data.activeConnectionId]);
+  }, [ws.initialized, activeTab?.id, activeTab?.connectionId, targets, data.activeConnectionId]);
 
   // Other tabs that point at a deleted connection fall back to the first one.
   useEffect(() => {
     if (!ws.initialized) return;
-    const ids = new Set(data.connections.map((c) => c.id));
+    const ids = new Set(targets.map((c) => c.id));
     ws.tabs.forEach((tab) => {
       if (tab.connectionId && !ids.has(tab.connectionId)) ws.patchTab(tab.id, { connectionId: data.connections[0]?.id ?? null });
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data.connections, ws.initialized]);
+  }, [targets, ws.initialized]);
 
   // The last known schema of the active connection, from disk (no network).
   useEffect(() => {
@@ -260,18 +280,18 @@ export default function App() {
   }, [activeConnection?.id, activeConnection?.host, activeConnection?.database]);
 
   /** Storage scope of the list shown in the sidebar (null = no connection). */
-  const sidebarScope = activeSaveScope === "global" ? GLOBAL_SCOPE : (activeConnection?.id ?? null);
+  const sidebarScope = activeSaveScope === "global" ? GLOBAL_SCOPE : activeTargetId;
   const savedQueries = sidebarScope ? itemsOf(data, "queries", sidebarScope) : [];
   const savedResults = sidebarScope ? itemsOf(data, "results", sidebarScope) : [];
   const savedTexts = useMemo(() => {
     const set = new Set<string>();
-    for (const scope of [GLOBAL_SCOPE, activeConnection?.id]) {
+    for (const scope of [GLOBAL_SCOPE, activeTargetId]) {
       if (scope) itemsOf(data, "queries", scope).forEach((q) => set.add(normalizeSql(q.query)));
     }
     return set;
-  }, [data, activeConnection?.id]);
+  }, [data, activeTargetId]);
 
-  const modalOpen = Boolean(connectionModal || savePrompt || showSaveResultModal || showExportModal || pendingDelete || settingsModal || palette || pendingGuard || pendingRisky || pendingClearHistory || pendingClearAgentLog || updateDialogOpen);
+  const modalOpen = Boolean(connectionModal || groupModal || savePrompt || showSaveResultModal || showExportModal || pendingDelete || settingsModal || palette || pendingGuard || pendingRisky || pendingClearHistory || pendingClearAgentLog || updateDialogOpen);
   const modalOpenRef = useRef(modalOpen);
   modalOpenRef.current = modalOpen;
   const paletteOpenRef = useRef(false);
@@ -294,6 +314,8 @@ export default function App() {
   tabsRef.current = ws.tabs;
   const connectionsRef = useRef(data.connections);
   connectionsRef.current = data.connections;
+  const groupsRef = useRef(data.groups);
+  groupsRef.current = data.groups;
 
   const editorTheme = useMemo(
     () => monacoTheme(settings.theme, settingsStore.appearance, accentOverride(settings.accent)),
@@ -304,7 +326,8 @@ export default function App() {
     tabInfo: (tabId) => {
       const tab = tabsRef.current.find((t) => t.id === tabId);
       if (!tab) return null;
-      const connection = connectionsRef.current.find((c) => c.id === tab.connectionId);
+      const group = groupsRef.current.find((g) => g.id === tab.connectionId);
+      const connection = connectionsRef.current.find((c) => c.id === (group ? group.members[0]?.connectionId : tab.connectionId));
       return { sql: tab.sql, dbType: connection?.db_type ?? "postgres" };
     },
     activeDbType: dbType,
@@ -339,6 +362,12 @@ export default function App() {
   const requestRun = useCallback(
     (request: RunRequest) => {
       const { connection } = request;
+      if (request.group) {
+        // Preprocessors may add statements of their own: check what each production member really gets.
+        const prod = request.group.members.filter((m) => m.connection.env === "prod");
+        const writes = settings.confirmProdWrites ? [...new Set(prod.flatMap((m) => m.statements.filter((statement) => isWriteStatement(statement, m.connection.db_type))))] : [];
+        return writes.length > 0 ? setPendingGuard({ request, writes }) : startRequest(request);
+      }
       if (isMetaCommand(request.text)) {
         if (settings.warnBackslash && isRiskyMetaCommand(request.text)) return setPendingRisky(request);
         return startRequest(request);
@@ -361,16 +390,26 @@ export default function App() {
     [settings.warnBackslash, settings.confirmProdWrites, startRequest],
   );
 
+  /** Runs text on a connection or on every connection of a group (each with its preprocessors). */
+  const runOn = (target: Target, init: Omit<RunRequest, "connection" | "group" | "psql">) => {
+    const psql = { path: settings.psqlPath, useFallback: settings.psqlFallback };
+    if (!isGroup(target)) return requestRun({ ...init, connection: target, psql });
+    const problem = isMetaCommand(init.text) ? "psql backslash commands do not run on connection groups. Run them on one of its connections." : groupProblem(target, data.connections);
+    if (problem) return ws.reportError(init.tabId, problem);
+    const members = target.members.map((member) => prepareMember(member, data.connections.find((c) => c.id === member.connectionId)!, init.text));
+    requestRun({ ...init, connection: members[0].connection, psql, group: { id: target.id, name: target.name || "Unnamed", members } });
+  };
+
   const runNow = (kind: RunKind) => {
     // The single guard for every way of starting a query (button, window shortcut, editor shortcut).
     if (modalOpenRef.current || !activeTab) return;
     // Other tabs may be running: only this tab's own query has to finish first.
     if (ws.runningTabIds.has(activeTab.id)) return;
-    if (!activeConnection) {
-      ws.reportError(activeTab.id, "No active connection selected.");
+    if (!activeConnection || !activeTarget) {
+      ws.reportError(activeTab.id, activeGroup ? "This group has no connections. Edit it to add some." : "No active connection selected.");
       return;
     }
-    if (activeConnection.db_type === "kafka") {
+    if (!activeGroup && activeConnection.db_type === "kafka") {
       const form = kafkaFormOf(activeTab.kafka);
       const problem = kafkaFormProblem(form, activeConnection.read_only);
       if (problem) return ws.reportError(activeTab.id, problem);
@@ -390,31 +429,18 @@ export default function App() {
       ws.reportError(activeTab.id, "No SQL statement to execute.");
       return;
     }
-    requestRun({
-      tabId: activeTab.id,
-      connection: activeConnection,
-      text,
-      offset: kind === "explain" ? -1 : target.offset,
-      rowLimit: settings.rowLimit,
-      psql: { path: settings.psqlPath, useFallback: settings.psqlFallback },
-    });
+    runOn(activeTarget, { tabId: activeTab.id, text, offset: kind === "explain" ? -1 : target.offset, rowLimit: settings.rowLimit });
   };
   runRef.current = runNow;
 
-  /** Run `sql` in a fresh tab (schema panel, history). */
-  const openAndRun = (sql: string, name: string, connection: Connection | null = activeConnection) => {
-    const tab = ws.addTab({ name, sql, connectionId: connection?.id ?? null });
+  /** Run sql in a fresh tab (schema panel, history). A backslash command from a group tab runs on its first connection. */
+  const openAndRun = (sql: string, name: string, target: Target | null = activeTarget) => {
+    const on = target && isGroup(target) && isMetaCommand(sql) ? activeConnection : target;
+    const tab = ws.addTab({ name, sql, connectionId: on?.id ?? null });
     setSelectedIndex(null);
-    if (!connection) return;
+    if (!on) return;
     // Started in the same tick as the new tab (React batches both into one render), so the tab never shows "not run yet".
-    requestRun({
-      tabId: tab.id,
-      connection,
-      text: sql,
-      offset: 0,
-      rowLimit: settings.rowLimit,
-      psql: { path: settings.psqlPath, useFallback: settings.psqlFallback },
-    });
+    runOn(on, { tabId: tab.id, text: sql, offset: 0, rowLimit: settings.rowLimit });
   };
 
   /** A Kafka form in a fresh tab, run at once (schema panel); run is what runs when it is not the form itself. */
@@ -434,16 +460,14 @@ export default function App() {
   const activeTabRunning = activeTab !== null && ws.runningTabIds.has(activeTab.id);
 
   const loadMore = () => {
-    if (!activeRun || !activeTab || !activeConnection || activeTabRunning) return;
+    if (!activeRun || !activeTab || !activeTarget || activeTabRunning) return;
     // Only the statement that was cut short: earlier statements of a script must not run twice.
     const set = activeRun.sets[activeRun.activeSet];
-    requestRun({
+    runOn(activeTarget, {
       tabId: activeTab.id,
-      connection: activeConnection,
-      text: set ? set.sql : activeRun.runSql,
+      text: set ? (set.source ?? set.sql) : activeRun.runSql,
       offset: set ? set.offset : activeRun.runOffset,
       rowLimit: Math.min(activeRun.rowLimit * 10, MAX_ROW_LIMIT),
-      psql: { path: settings.psqlPath, useFallback: settings.psqlFallback },
     });
   };
 
@@ -453,14 +477,12 @@ export default function App() {
 
   /** Run the text of the last run again, optionally replacing it or overriding the timeout. */
   const rerunLast = (override: { text?: string; offset?: number; timeoutSecs?: number } = {}) => {
-    if (!activeRun || !activeTab || !activeConnection || activeTabRunning) return;
-    requestRun({
+    if (!activeRun || !activeTab || !activeTarget || activeTabRunning) return;
+    runOn(activeTarget, {
       tabId: activeTab.id,
-      connection: activeConnection,
       text: override.text ?? activeRun.runSql,
       offset: override.offset ?? activeRun.runOffset,
       rowLimit: activeRun.rowLimit || settings.rowLimit,
-      psql: { path: settings.psqlPath, useFallback: settings.psqlFallback },
       timeoutSecs: override.timeoutSecs,
     });
   };
@@ -471,8 +493,8 @@ export default function App() {
     history.add({
       at: Date.now(),
       sql: request.text.trim(),
-      connectionId: request.connection.id,
-      connectionName: request.connection.name,
+      connectionId: request.group?.id ?? request.connection.id,
+      connectionName: request.group?.name ?? request.connection.name,
       status: summary.status,
       ms: summary.ms,
       rows: summary.rows,
@@ -481,6 +503,16 @@ export default function App() {
       error: summary.error,
     });
     setActiveHistoryId(null);
+
+    if (summary.members) {
+      summary.members.forEach((member, index) => {
+        const wasKnown = connStatus.get(member.connectionId).state === "ok";
+        connStatus.mark(member.connectionId, member.connectionFailed ? { state: "err", error: member.error } : { state: "ok" });
+        const connection = data.connections.find((c) => c.id === member.connectionId);
+        if (index === 0 && connection && !member.connectionFailed && !wasKnown && settings.autocomplete) void schemas.load(connection);
+      });
+      return;
+    }
 
     const reachable = !summary.connectionFailed;
     const wasKnown = connStatus.get(request.connection.id).state === "ok";
@@ -506,7 +538,7 @@ export default function App() {
   };
 
   const newTab = (init: Partial<QueryTab> = {}) => {
-    ws.addTab({ connectionId: activeConnection?.id ?? data.activeConnectionId, ...init });
+    ws.addTab({ connectionId: activeTargetId ?? data.activeConnectionId, ...init });
     setSelectedIndex(null);
     window.setTimeout(() => editor.focus(), 0);
   };
@@ -587,7 +619,7 @@ export default function App() {
    * in the background so the tree and autocomplete are ready. Read-only: nothing is written. Clicking the same
    * connection again within a short while does not reconnect.
    */
-  const warmUp = async (connection: Connection) => {
+  const warmUp = async (connection: Connection, loadSchema = true) => {
     const id = connection.id;
     if (warming.current.has(id)) return;
     const last = warmedAt.current.get(id) ?? 0;
@@ -599,7 +631,7 @@ export default function App() {
       const report = await testConnection(connection);
       if (report.ok) {
         connStatus.mark(id, { state: "ok", version: report.server_version });
-        void schemas.load(connection);
+        if (loadSchema) void schemas.load(connection);
       } else {
         connStatus.mark(id, { state: "err", error: report.steps[report.steps.length - 1]?.detail ?? "failed" });
       }
@@ -620,6 +652,50 @@ export default function App() {
     appData.selectConnection(connection.id);
     editor.clearMarkers();
     setSelectedIndex(null);
+  };
+
+  // --- connection groups -----------------------------------------------------------------------
+  /** Puts the active tab on the group. Its connections are checked; only the first one's schema is read (autocomplete). */
+  const selectGroupTab = (group: ConnectionGroup) => {
+    if (!activeTab) return;
+    group.members.forEach((member, index) => {
+      const connection = data.connections.find((c) => c.id === member.connectionId);
+      if (connection) void warmUp(connection, index === 0);
+    });
+    if (group.id === activeTab.connectionId) return;
+    ws.abort(activeTab.id);
+    ws.patchTab(activeTab.id, { connectionId: group.id });
+    appData.selectConnection(group.id);
+    editor.clearMarkers();
+    setSelectedIndex(null);
+  };
+
+  const selectTarget = (target: Target) => (isGroup(target) ? selectGroupTab(target) : selectConnectionTab(target));
+
+  const saveGroup = (group: ConnectionGroup) => {
+    const isNew = !group.id;
+    const id = appData.saveGroup(group);
+    setGroupModal(null);
+    if (isNew) {
+      selectGroupTab({ ...group, id });
+      notify("info", `Group “${group.name}” saved. Queries on it run on all ${group.members.length} connections.`);
+    }
+  };
+
+  const duplicateGroup = (group: ConnectionGroup) => {
+    appData.saveGroup({ ...group, id: "", name: `${group.name || "Unnamed"} copy`, members: group.members.map((m) => ({ ...m, id: crypto.randomUUID() })) });
+    notify("info", `Created “${group.name || "Unnamed"} copy”.`);
+  };
+
+  const testGroup = (group: ConnectionGroup) => {
+    const seen = new Set<string>();
+    group.members.forEach((member) => {
+      const connection = data.connections.find((c) => c.id === member.connectionId);
+      if (connection && !seen.has(connection.id)) {
+        seen.add(connection.id);
+        void testConnectionFromMenu(connection);
+      }
+    });
   };
 
   const testConnectionFromMenu = async (connection: Connection) => {
@@ -650,6 +726,9 @@ export default function App() {
       ws.tabs.filter((t) => t.connectionId === pendingDelete.item.id).forEach((t) => ws.abort(t.id));
       appData.deleteConnection(pendingDelete.item.id);
       schemas.forget(pendingDelete.item.id);
+    } else if (pendingDelete.type === "group") {
+      ws.tabs.filter((t) => t.connectionId === pendingDelete.item.id).forEach((t) => ws.abort(t.id));
+      appData.deleteGroup(pendingDelete.item.id);
     } else if (pendingDelete.type === "query") {
       appData.removeQuery(pendingDelete.scope, pendingDelete.item.id);
     } else {
@@ -694,7 +773,7 @@ export default function App() {
   const activeResult = activeSet?.result ?? null;
 
   /** Local results are filed under the connection that produced them. */
-  const resultScope = activeSaveScope === "global" ? GLOBAL_SCOPE : (activeRun?.connectionId || activeConnection?.id || null);
+  const resultScope = activeSaveScope === "global" ? GLOBAL_SCOPE : (activeRun?.group?.id || activeRun?.connectionId || activeTargetId || null);
 
   const saveResultConfirmed = (name: string) => {
     if (!activeResult || !resultScope) return;
@@ -742,7 +821,7 @@ export default function App() {
     setActiveResultId(saved.id);
     setSelectedIndex(null);
     const scopeConnection = sidebarScope === GLOBAL_SCOPE ? null : sidebarScope;
-    const name = data.connections.find((c) => c.id === scopeConnection)?.name ?? "";
+    const name = targetOf(scopeConnection)?.name ?? "";
     ws.showSavedResult(activeTab.id, { columns: saved.columns, rows: saved.rows, truncated: saved.truncated, message: null }, `saved result “${saved.name}”`, scopeConnection, name, saved.query);
     if (activeTab.savedQueryId) ws.patchTab(activeTab.id, { savedQueryId: null, savedScope: null });
     if (isKafkaText(saved.query)) ws.patchTab(activeTab.id, { kafka: saved.query });
@@ -752,9 +831,16 @@ export default function App() {
   const deleteModalText = (() => {
     if (!pendingDelete) return { title: "", message: "" };
     if (pendingDelete.type === "connection") {
+      const inGroups = data.groups.filter((g) => g.members.some((m) => m.connectionId === pendingDelete.item.id)).map((g) => `"${g.name || "Unnamed"}"`);
       return {
         title: "Delete Connection",
-        message: `Are you sure you want to delete "${pendingDelete.item.name || "Unnamed"}"? Its saved queries, saved results and password are deleted too.`,
+        message: `Are you sure you want to delete "${pendingDelete.item.name || "Unnamed"}"? Its saved queries, saved results and password are deleted too.${inGroups.length > 0 ? ` It is also removed from the group${inGroups.length === 1 ? "" : "s"} ${inGroups.join(", ")}.` : ""}`,
+      };
+    }
+    if (pendingDelete.type === "group") {
+      return {
+        title: "Delete Connection Group",
+        message: `Are you sure you want to delete the group "${pendingDelete.item.name || "Unnamed"}" and its saved queries and results? Its connections are kept.`,
       };
     }
     const scopeLabel = pendingDelete.scope === GLOBAL_SCOPE ? "global " : "";
@@ -780,10 +866,10 @@ export default function App() {
   };
 
   // --- history ----------------------------------------------------------------------------------
-  const restoreEntry = (entry: HistoryEntry, silent = false) => {
-    const connection = data.connections.find((c) => c.id === entry.connectionId);
+  const restoreEntry = (entry: HistoryEntry, silent = false): Target | null => {
+    const connection = targetOf(entry.connectionId);
     if (!activeTab) return null;
-    if (connection && connection.id !== activeTab.connectionId) selectConnectionTab(connection);
+    if (connection && connection.id !== activeTab.connectionId) selectTarget(connection);
     if (activeTab.savedQueryId) ws.patchTab(activeTab.id, { savedQueryId: null, savedScope: null }); // different text now: do not overwrite that saved query with it
     if (isKafkaText(entry.sql)) {
       // Only the part that ran is in history: keep the rest of the tab's form.
@@ -799,7 +885,7 @@ export default function App() {
       const name = connection?.name ?? entry.connectionName;
       setRestoredNotes((notes) => ({ ...notes, [activeTab.id]: `Restored from ${dayLabel(entry.at).toLowerCase()} ${timeLabel(entry.at)}${name ? ` on ${name}` : ""}. Results aren’t stored in history.` }));
     }
-    return connection ?? activeConnection;
+    return connection ?? activeTarget;
   };
 
   const rerunEntry = (entry: HistoryEntry) => {
@@ -807,14 +893,7 @@ export default function App() {
     const connection = restoreEntry(entry, true);
     if (!connection) return;
     // Built from the entry itself: the closures of this render still see the connection from before the switch.
-    requestRun({
-      tabId: activeTab.id,
-      connection,
-      text: entry.sql,
-      offset: 0,
-      rowLimit: isKafkaText(entry.sql) ? kafkaFormOf(entry.sql).read.limit : settings.rowLimit,
-      psql: { path: settings.psqlPath, useFallback: settings.psqlFallback },
-    });
+    runOn(connection, { tabId: activeTab.id, text: entry.sql, offset: 0, rowLimit: isKafkaText(entry.sql) ? kafkaFormOf(entry.sql).read.limit : settings.rowLimit });
   };
 
   const stepHistory = (direction: -1 | 1) => {
@@ -932,6 +1011,7 @@ export default function App() {
       { id: "a-file", group: "Actions", icon: I.file, label: "Open .sql file…", run: () => void openSqlFile() },
       { id: "a-newconn", group: "Actions", icon: I.plus, label: "New connection…", run: () => addConnection() },
       { id: "a-url", group: "Actions", icon: I.link, label: "New connection from URL…", run: () => addConnection(true) },
+      { id: "a-newgroup", group: "Actions", icon: I.plus, label: "New connection group…", run: () => setGroupModal({ group: emptyGroup(), isEditing: false }) },
       { id: "a-export", group: "Actions", icon: I.download, label: "Export connections and saved items…", run: () => setShowExportModal(true) },
       { id: "a-import", group: "Actions", icon: I.upload, label: "Import from file…", run: () => void importConnections() },
       { id: "a-schema", group: "Actions", icon: I.db, label: "Show schema", run: () => setSidebarMode("schema") },
@@ -952,12 +1032,22 @@ export default function App() {
         run: () => selectConnectionTab(connection),
       }),
     );
+    data.groups.forEach((group) =>
+      items.push({
+        id: `g-${group.id}`,
+        group: "Connections",
+        icon: I.db,
+        label: group.name || "Unnamed",
+        sub: `group · ${group.members.map((m) => data.connections.find((c) => c.id === m.connectionId)?.name ?? "?").join(", ")}`,
+        run: () => selectGroupTab(group),
+      }),
+    );
     ws.tabs.forEach((tab) =>
       items.push({ id: `t-${tab.id}`, group: "Tabs", icon: I.file, label: tab.name, sub: displayText(tabText(tab)).replace(/\s+/g, " ").slice(0, 80), mono: true, run: () => selectTab(tab.id) }),
     );
     [
       ...savedQueries.map((query) => ({ query, scope: sidebarScope })),
-      ...(activeSaveScope === "local" && activeConnection ? itemsOf(data, "queries", GLOBAL_SCOPE).map((query) => ({ query, scope: GLOBAL_SCOPE })) : []),
+      ...(activeSaveScope === "local" && activeTargetId ? itemsOf(data, "queries", GLOBAL_SCOPE).map((query) => ({ query, scope: GLOBAL_SCOPE })) : []),
     ].forEach(({ query, scope }) =>
       items.push({ id: `q-${query.id}`, group: "Saved queries", icon: I.file, label: query.name, sub: displayText(query.query).replace(/\s+/g, " ").slice(0, 90), mono: true, run: () => selectQuery(query, scope) }),
     );
@@ -980,7 +1070,7 @@ export default function App() {
     }
     return items;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [palette, settings, data, ws.tabs, schemaState.schema, activeConnection?.id, activeTab?.id]);
+  }, [palette, settings, data, ws.tabs, schemaState.schema, activeTargetId, activeTab?.id]);
 
   // --- keyboard ---------------------------------------------------------------------------------
   const selectedIndexRef = useRef(selectedIndex);
@@ -1115,10 +1205,16 @@ export default function App() {
   };
 
   // --- derived view state -------------------------------------------------------------------
-  const prodBanner =
-    settings.highlightProd && activeConnection?.env === "prod"
-      ? { name: activeConnection.name || "Unnamed", host: activeConnection.host, readOnly: activeConnection.read_only }
-      : null;
+  const prodMembers = activeGroup ? activeGroup.members.map((m) => data.connections.find((c) => c.id === m.connectionId)).filter((c): c is Connection => c?.env === "prod") : [];
+  const prodBanner = !settings.highlightProd
+    ? null
+    : activeGroup
+      ? prodMembers.length > 0
+        ? { name: activeGroup.name || "Unnamed", host: `prod: ${prodMembers.map((c) => c.name || c.host).join(", ")}`, readOnly: prodMembers.every((c) => c.read_only) }
+        : null
+      : activeConnection?.env === "prod"
+        ? { name: activeConnection.name || "Unnamed", host: activeConnection.host, readOnly: activeConnection.read_only }
+        : null;
 
   const dataViewActions = {
     onSelectRow: (index: number) => setSelectedIndex((current) => (current === index ? null : index)),
@@ -1130,6 +1226,10 @@ export default function App() {
       if (activeTab) ws.selectSet(activeTab.id, index);
       setSelectedIndex(null);
     },
+    onSelectMember: (index: number) => {
+      if (activeTab) ws.selectMember(activeTab.id, index);
+      setSelectedIndex(null);
+    },
     onCancel: abort,
     onDismissBanner: () => activeTab && setRestoredNotes((notes) => { const { [activeTab.id]: _gone, ...rest } = notes; return rest; }),
     onRunRestored: () => runNow("script"),
@@ -1138,8 +1238,9 @@ export default function App() {
     onJumpToError: (set: ResultSet) => {
       const position = set.error?.position;
       const text = editor.editorRef.current?.getModel()?.getValue() ?? "";
-      if (!position || set.offset < 0 || text.slice(set.offset, set.offset + set.sql.length) !== set.sql) {
-        notify("info", "The editor changed since this run, so the position may be off.");
+      const written = set.source ?? set.sql;
+      if (!position || set.offset < 0 || text.slice(set.offset, set.offset + written.length) !== written || set.source !== undefined) {
+        notify("info", set.source !== undefined ? "Preprocessors of this connection changed the statement, so the position may be off." : "The editor changed since this run, so the position may be off.");
         if (!position) return;
       }
       editor.markError(Math.max(0, set.offset) + position - 1, tokenLengthAt(set.sql, position), set.error?.message.split("\n")[0] ?? "", true);
@@ -1150,18 +1251,19 @@ export default function App() {
       const text = model?.getValue() ?? "";
       const local = findIdentifier(set.sql, from, (set.error?.position ?? 1) - 1);
       const absolute = set.offset + local;
-      if (local < 0 || set.offset < 0 || text.slice(absolute, absolute + from.length) !== from) {
+      if (set.source !== undefined || local < 0 || set.offset < 0 || text.slice(absolute, absolute + from.length) !== from) {
         notify("error", "The editor changed since this run. Fix it by hand, or run again.");
         return;
       }
       editor.replaceRange(absolute, from.length, to);
       const relative = absolute - activeRun.runOffset;
       const fixed = relative >= 0 && activeRun.runSql.slice(relative, relative + from.length) === from ? activeRun.runSql.slice(0, relative) + to + activeRun.runSql.slice(relative + from.length) : activeRun.runSql;
-      // Statements before the broken one already ran: continue from it.
-      window.setTimeout(() => rerunLast({ text: textFrom(set, fixed, activeRun.runOffset), offset: set.offset }), 0);
+      // Statements before the broken one already ran: continue from it. Other connections of a group may have run it all: run everything again.
+      window.setTimeout(() => (activeRun.group ? rerunLast({ text: fixed }) : rerunLast({ text: textFrom(set, fixed, activeRun.runOffset), offset: set.offset })), 0);
     },
-    onExplain: (set: ResultSet) => rerunLast({ text: `explain ${set.sql}`, offset: -1 }),
+    onExplain: (set: ResultSet) => rerunLast({ text: `explain ${set.source ?? set.sql}`, offset: -1 }),
     onRunWithTimeout: (secs: number) => {
+      if (activeRun?.group) return rerunLast({ timeoutSecs: secs });
       const failed = activeRun?.sets.find((set) => set.error);
       rerunLast({ text: activeRun ? textFrom(failed, activeRun.runSql, activeRun.runOffset) : undefined, offset: failed?.offset, timeoutSecs: secs });
     },
@@ -1195,7 +1297,9 @@ export default function App() {
   }, [isKafka, activeResult]);
   const kafkaProblem = isKafka && activeConnection ? kafkaFormProblem(kafkaForm, activeConnection.read_only) : null;
 
-  const canLoadMore = Boolean(activeResult?.truncated && activeRun && activeRun.runOffset >= 0 && !activeRun.resultSource && activeRun.rowLimit < MAX_ROW_LIMIT && activeConnection);
+  const canLoadMore = Boolean(activeResult?.truncated && activeRun && activeRun.runOffset >= 0 && !activeRun.resultSource && activeRun.rowLimit < MAX_ROW_LIMIT && activeTarget);
+  /** Connection of the result on screen (a group run shows one of its connections). */
+  const viewConnection = (activeRun?.group && data.connections.find((c) => c.id === activeRun.connectionId)) || activeConnection;
   const tableName = guessTable(activeSet?.sql);
 
   const sidebarPanel = (
@@ -1206,7 +1310,7 @@ export default function App() {
       activeSidebarTab={activeSidebarTab}
       agentPanel={
         <AgentPanel
-          activeConnectionId={activeConnection?.id ?? null}
+          activeConnectionId={activeTargetId}
           entries={agentLog.entries}
           onClear={() => setPendingClearAgentLog(true)}
           onCopy={(text) => copy(text, "the SQL")}
@@ -1218,7 +1322,7 @@ export default function App() {
       agentUnseen={agentLog.unseen}
       historyPanel={
         <HistoryPanel
-          activeConnectionId={activeConnection?.id ?? null}
+          activeConnectionId={activeTargetId}
           activeEntryId={activeHistoryId}
           connections={data.connections}
           entries={history.entries}
@@ -1270,8 +1374,16 @@ export default function App() {
       <div className="window-drag-region" data-tauri-drag-region onMouseDown={startWindowDrag} />
 
       <ConnectionTabs
-        activeConnectionId={activeConnection?.id ?? null}
+        activeConnectionId={activeTargetId}
         connections={data.connections}
+        groups={data.groups}
+        onAddGroup={() => setGroupModal({ group: emptyGroup(), isEditing: false })}
+        onEditGroup={(group) => setGroupModal({ group, isEditing: true })}
+        onDuplicateGroup={duplicateGroup}
+        onDeleteGroup={(group) => setPendingDelete({ type: "group", item: group })}
+        onTestGroup={testGroup}
+        onSelectGroup={selectGroupTab}
+        onReorderGroups={appData.moveGroup}
         highlightProd={settings.highlightProd}
         onAddConnection={() => addConnection()}
         onAddFromUrl={() => addConnection(true)}
@@ -1331,7 +1443,8 @@ export default function App() {
               abortShortcut="Mod+."
               actions={dataViewActions}
               canLoadMore={canLoadMore}
-              connection={activeConnection}
+              connection={viewConnection}
+              targetName={activeTarget?.name ?? null}
               executeShortcut={settings.shortcuts.execute}
               prefs={{ nullText: settings.nullText, rowNumbers: settings.rowNumbers, rowHeight: DENSITY_ROW_HEIGHT[settings.density], prettyJson: settings.prettyJson, findShortcut: settings.shortcuts.find, loadingAnimation: settings.loadingAnimation }}
               recordsTableRef={recordsTableRef}
@@ -1361,7 +1474,7 @@ export default function App() {
             editorContainerRef={editor.editorContainerRef}
             execScope={settings.execScope}
             executeShortcut={settings.shortcuts.execute}
-            commandUnsupported={dbType !== "postgres"}
+            commandUnsupported={activeGroup ? "\\ psql commands do not run on connection groups" : dbType !== "postgres" ? "\\ psql commands only work on Postgres" : null}
             isCommandQuery={isMetaCommand(activeTab?.sql ?? "")}
             isLoading={activeTabRunning}
             onAbortQuery={abort}
@@ -1412,6 +1525,7 @@ export default function App() {
 
       <StatusBar
         connection={activeConnection}
+        group={activeGroup ? { name: activeGroup.name, size: activeGroup.members.length } : null}
         onOpenSettings={(section) => openSettings(section)}
         rowLimit={settings.rowLimit}
         run={activeRun}
@@ -1437,6 +1551,10 @@ export default function App() {
             else connStatus.mark(draft.id, { state: "err", error: error ?? report?.steps[report.steps.length - 1]?.detail ?? "failed" });
           }}
         />
+      )}
+
+      {groupModal && (
+        <GroupModal connections={data.connections} initial={groupModal.group} isEditing={groupModal.isEditing} onClose={() => setGroupModal(null)} onSave={saveGroup} />
       )}
 
       {showExportModal && (
@@ -1496,8 +1614,8 @@ export default function App() {
       {pendingGuard && (
         <ProdGuardModal
           kafka={pendingGuard.kafka}
-          connectionName={pendingGuard.request.connection.name}
-          host={pendingGuard.request.connection.host}
+          connectionName={pendingGuard.request.group?.name ?? pendingGuard.request.connection.name}
+          host={pendingGuard.request.group ? pendingGuard.request.group.members.filter((m) => m.connection.env === "prod").map((m) => m.label).join(", ") : pendingGuard.request.connection.host}
           onClose={() => setPendingGuard(null)}
           onConfirm={() => {
             const { request } = pendingGuard;

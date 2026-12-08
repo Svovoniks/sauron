@@ -135,11 +135,42 @@ export interface SavedResult {
   truncated: boolean;
 }
 
+/**
+ * Changes a group member makes to a query before it runs on that member's connection.
+ * schema: Postgres sets search_path for the run, ClickHouse uses it as the database.
+ * replace: plain text find and replace in every statement.
+ * prepend: statements run first in the same session; their results are not shown.
+ */
+export type QueryPreprocessor =
+  | { kind: "schema"; schema: string }
+  | { kind: "replace"; find: string; replace: string }
+  | { kind: "prepend"; sql: string };
+
+export type PreprocessorKind = QueryPreprocessor["kind"];
+
+export interface GroupMember {
+  id: string;
+  /** A standalone connection; the member uses its address, login and safety settings. */
+  connectionId: string;
+  /** Optional name for the result tab, e.g. when the same connection is in a group twice. */
+  label: string;
+  preprocessors: QueryPreprocessor[];
+}
+
+/** Runs one query on several saved connections at once. */
+export interface ConnectionGroup {
+  id: string;
+  name: string;
+  members: GroupMember[];
+}
+
 /** Key used in `queries` / `results` for items shared between all connections. */
 export const GLOBAL_SCOPE = "global";
 
 export interface AppData {
   connections: Connection[];
+  groups: ConnectionGroup[];
+  /** Id of a connection or of a group. */
   activeConnectionId: string | null;
   /** scope (connection id or GLOBAL_SCOPE) -> items */
   queries: Record<string, SavedQuery[]>;
@@ -148,6 +179,7 @@ export interface AppData {
 
 export const emptyAppData = (): AppData => ({
   connections: [],
+  groups: [],
   activeConnectionId: null,
   queries: {},
   results: {},

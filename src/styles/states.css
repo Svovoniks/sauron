@@ -599,3 +599,12 @@
 kbd {
   font-family: var(--font-ui);
 }
+
+/* group runs: one tab per connection, above the statement tabs */
+.rsets.members .rset {
+  font-weight: 600;
+}
+
+.rsets.members .rset.empty:not(.active) {
+  opacity: 0.6;
+}

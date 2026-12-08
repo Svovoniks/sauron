@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   normalizeConnection,
+  normalizeGroups,
   normalizeQueriesByScope,
   normalizeResultsByScope,
   readLegacyLocalStorage,
@@ -63,15 +64,17 @@ export async function loadAppData(): Promise<LoadResult> {
   const connections: Connection[] = (Array.isArray(connectionsFile.connections) ? connectionsFile.connections : [])
     .map((raw) => normalizeConnection(raw)?.connection)
     .filter((c): c is Connection => c !== undefined);
+  const groups = normalizeGroups(connectionsFile.groups, new Set(connections.map((c) => c.id)));
   const storedActive = connectionsFile.activeConnectionId;
   const activeConnectionId =
-    typeof storedActive === "string" && connections.some((c) => c.id === storedActive)
+    typeof storedActive === "string" && [...connections, ...groups].some((c) => c.id === storedActive)
       ? storedActive
       : (connections[0]?.id ?? null);
 
   return {
     data: {
       connections,
+      groups,
       activeConnectionId,
       queries: normalizeQueriesByScope(asRecord(rawQueries).byScope),
       results: normalizeResultsByScope(asRecord(rawResults).byScope),
@@ -96,6 +99,7 @@ async function migrateLegacyStorage(messages: LoadResult["messages"]): Promise<A
 
   const data: AppData = {
     connections: legacy.connections,
+    groups: [],
     activeConnectionId: legacy.activeConnectionId,
     queries: legacy.queries,
     results: legacy.results,
@@ -131,7 +135,7 @@ export function serializeSlice(name: SliceName, data: AppData): string {
   switch (name) {
     case "connections":
       return JSON.stringify(
-        { version: VERSION, activeConnectionId: data.activeConnectionId, connections: data.connections },
+        { version: VERSION, activeConnectionId: data.activeConnectionId, connections: data.connections, groups: data.groups },
         null,
         2,
       );

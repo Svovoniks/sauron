@@ -1,4 +1,3 @@
-import type { Connection } from "../types/app";
 import type { QueryTab } from "../types/workspace";
 import { isKafkaText } from "./kafka";
 
@@ -33,9 +32,10 @@ export interface SessionFile {
   tabs: QueryTab[];
 }
 
-export function normalizeSession(raw: unknown, connections: Connection[]): SessionFile {
+/** targets: the saved connections and groups a tab may point at. */
+export function normalizeSession(raw: unknown, targets: { id: string }[]): SessionFile {
   if (!isRecord(raw) || !Array.isArray(raw.tabs)) return { activeTabId: null, tabs: [] };
-  const known = new Set(connections.map((c) => c.id));
+  const known = new Set(targets.map((c) => c.id));
   const seen = new Set<string>();
   const tabs: QueryTab[] = [];
   for (const item of raw.tabs.slice(0, MAX_TABS)) {

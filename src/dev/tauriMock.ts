@@ -137,6 +137,17 @@ function seed() {
         conn("events", "events", "ch.prod.internal", "prod", true, "clickhouse"),
         conn("kafka", "kafka-staging", "kafka-1.staging.internal", "staging", false, "kafka"),
       ],
+      groups: [
+        {
+          id: "all-pg",
+          name: "all postgres",
+          members: [
+            { id: "m1", connectionId: "local", label: "", preprocessors: [] },
+            { id: "m2", connectionId: "staging", label: "", preprocessors: [{ kind: "schema", schema: "shop" }] },
+            { id: "m3", connectionId: "prod", label: "", preprocessors: [{ kind: "prepend", sql: "set work_mem = '64MB'" }] },
+          ],
+        },
+      ],
     }),
   );
   files.set(

@@ -26,6 +26,8 @@ and asks before installing one.
 - **Errors** underline the failing statement and suggest fixes, such as "did you mean ...?" for a mistyped column
 - **Schema** sidebar with tables, views, functions, columns and keys
 - **psql commands:** text starting with `\` goes to your `psql`; without it, the read-only catalog commands (`\dt`, `\d table`, ...) still work
+- **Connection groups:** run one query on several saved connections at once, each with its own preprocessors (set a schema, replace
+  text, run statements first); one result tab per connection, those with rows first
 - **Postgres clusters:** several hosts per connection with a primary / replica choice, TLS and client certificate login
 - **Safe by default:** connections are read-only with a query timeout until you change that, and a connection tagged prod asks you to
   type its name before any write

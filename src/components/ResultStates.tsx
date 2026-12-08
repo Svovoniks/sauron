@@ -164,6 +164,12 @@ export function RunningState({ run, timeoutSecs, onCancel, abortShortcut, animat
         <span className="mini-spinner" />
         <span>
           Running on <b>{run.connectionName}</b> for <b className="tabular">{(elapsed / 1000).toFixed(1)} s</b>
+          {run.group ? (
+            <>
+              {" "}
+              · {run.group.members.filter((m) => m.status === "done").length} of {run.group.members.length} connections done
+            </>
+          ) : null}
         </span>
         <span className="sp" />
         {timeoutSecs > 0 ? <span>timeout {timeoutSecs} s</span> : <span>no timeout</span>}

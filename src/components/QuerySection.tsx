@@ -10,8 +10,8 @@ interface QuerySectionProps {
   tabs: ReactNode;
   isLoading: boolean;
   isCommandQuery: boolean;
-  /** A backslash command on a connection that is not Postgres: it will be rejected. */
-  commandUnsupported: boolean;
+  /** Why a backslash command will be rejected here (not Postgres, a group), or null. */
+  commandUnsupported: string | null;
   /** Shown above the editor on production connections. */
   prodBanner: { name: string; host: string; readOnly: boolean } | null;
   execScope: ExecScope;
@@ -47,7 +47,7 @@ export function QuerySection({ editorContainerRef, tabs, isLoading, isCommandQue
               Open SQL file…
             </button>
             <span className={`query-hint ${isCommandQuery && commandUnsupported ? "unsupported" : ""}`} role={isCommandQuery && commandUnsupported ? "alert" : undefined}>
-              {isCommandQuery ? (commandUnsupported ? "\\ psql commands only work on Postgres" : "\\ psql command") : `${comboText(executeShortcut)} to execute`}
+              {isCommandQuery ? (commandUnsupported ?? "\\ psql command") : `${comboText(executeShortcut)} to execute`}
             </span>
           </div>
         </div>
