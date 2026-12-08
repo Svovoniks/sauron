@@ -727,30 +727,14 @@ export default function App() {
     });
   };
 
-  /** Open a saved query on the active connection. Scope is where the query is stored (the palette also lists global ones). */
+  /**
+   * Open a saved query in a new tab on the active connection, every time: an empty tab or a tab that already
+   * has the query open is not reused. Scope is where the query is stored (the palette also lists global ones).
+   */
   const selectQuery = (query: SavedQuery, scope: string | null = sidebarScope) => {
     if (!scope) return;
-    // Reuse a tab that already has this query open only when it is on the active connection:
-    // switching to a tab also switches the connection, so a tab on another one would jump away.
-    const linked = ws.tabs.find(
-      (tab) => tab.savedQueryId === query.id && tab.savedScope === scope && tab.connectionId === (activeConnection?.id ?? null),
-    );
-    if (linked) return selectTab(linked.id);
-    if (isKafkaText(query.query)) {
-      // A Kafka form: into this tab when it is on Kafka and its form is still empty, otherwise a new tab.
-      if (activeTab && isKafka && !activeTab.savedQueryId && !kafkaFormOf(activeTab.kafka).topic.trim()) {
-        ws.patchTab(activeTab.id, { savedQueryId: query.id, savedScope: scope, name: query.name, kafka: query.query });
-      } else {
-        newTab({ name: query.name, kafka: query.query, savedQueryId: query.id, savedScope: scope });
-      }
-      return;
-    }
-    if (activeTab && !activeTab.sql.trim() && !activeTab.savedQueryId) {
-      ws.patchTab(activeTab.id, { savedQueryId: query.id, savedScope: scope, name: query.name });
-      editor.replaceText(query.query);
-    } else {
-      newTab({ name: query.name, sql: query.query, savedQueryId: query.id, savedScope: scope });
-    }
+    const text = isKafkaText(query.query) ? { kafka: query.query } : { sql: query.query };
+    newTab({ name: query.name, ...text, savedQueryId: query.id, savedScope: scope });
   };
 
   const selectResult = (saved: SavedResult) => {
