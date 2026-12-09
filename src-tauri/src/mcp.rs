@@ -412,8 +412,9 @@ impl Server {
                     entry["description"] = json!(c.description.trim());
                 }
                 // host may be a comma separated list of cluster nodes; this says which node is used
-                if c.params.db_type == DbType::Postgres && c.params.target_session_attrs != TargetSessionAttrs::Any {
-                    entry["target_session_attrs"] = json!(c.params.target_session_attrs.libpq_name());
+                let host_list = c.params.pg_hosts().is_ok_and(|hosts| hosts.hosts.len() > 1);
+                if c.params.db_type == DbType::Postgres && host_list && c.params.target_session_attrs != TargetSessionAttrs::Any {
+                    entry["target_session_attrs"] = json!(c.params.target_session_attrs.name());
                 }
                 entry
             })

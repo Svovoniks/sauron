@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Message returned (and matched by the UI) when a query was stopped by the user.
 pub const CANCELLED: &str = "Query was cancelled";
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SslMode {
     Disable,
@@ -16,14 +16,16 @@ pub enum SslMode {
     Verify,
 }
 
-/// Postgres only: which node of a multi-host list to keep (libpq's target_session_attrs).
-/// The driver tries the hosts in order and keeps the first one that matches.
+/// Postgres only: which node of a multi-host list to keep (libpq's target_session_attrs, plus prefer-primary).
+/// The hosts are tried in order and the first one that matches is kept.
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum TargetSessionAttrs {
-    /// The first host that accepts the connection, primary or replica (the behaviour before multi-host support).
-    #[default]
+    /// The first host that accepts the connection, primary or replica.
     Any,
+    /// The first host that accepts writes, else the first replica that answers. Not a libpq mode.
+    #[default]
+    PreferPrimary,
     /// A node that accepts writes: the primary.
     ReadWrite,
     /// A node that only allows reads: a replica.
@@ -31,12 +33,22 @@ pub enum TargetSessionAttrs {
 }
 
 impl TargetSessionAttrs {
-    /// The libpq spelling (PGTARGETSESSIONATTRS, target_session_attrs=...).
-    pub fn libpq_name(self) -> &'static str {
+    /// The spelling the app stores; libpq knows all but prefer-primary.
+    pub fn name(self) -> &'static str {
         match self {
             TargetSessionAttrs::Any => "any",
+            TargetSessionAttrs::PreferPrimary => "prefer-primary",
             TargetSessionAttrs::ReadWrite => "read-write",
             TargetSessionAttrs::ReadOnly => "read-only",
+        }
+    }
+
+    /// Whether a host whose transaction_read_only is read_only is the one this mode wants.
+    pub fn wants(self, read_only: bool) -> bool {
+        match self {
+            TargetSessionAttrs::Any => true,
+            TargetSessionAttrs::PreferPrimary | TargetSessionAttrs::ReadWrite => !read_only,
+            TargetSessionAttrs::ReadOnly => read_only,
         }
     }
 }
@@ -115,7 +127,7 @@ pub struct ConnectionParams {
     /// Use the default certificate files from Settings instead of the three above.
     #[serde(default)]
     pub use_default_certs: bool,
-    /// Postgres only; "any" for connections saved before multi-host support.
+    /// Postgres only.
     #[serde(default)]
     pub target_session_attrs: TargetSessionAttrs,
     /// Kafka only; used when username is set.
@@ -261,15 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn saved_connections_without_the_field_target_any_node() {
-        assert_eq!(conn("h", "5432").target_session_attrs, TargetSessionAttrs::Any);
+    fn saved_connections_without_the_field_prefer_the_primary() {
+        assert_eq!(conn("h", "5432").target_session_attrs, TargetSessionAttrs::PreferPrimary);
         let c: ConnectionParams = serde_json::from_value(serde_json::json!({
             "id": "t", "host": "h", "port": "1", "username": "", "database": "", "db_type": "postgres",
             "target_session_attrs": "read-write",
         }))
         .unwrap();
         assert_eq!(c.target_session_attrs, TargetSessionAttrs::ReadWrite);
-        assert_eq!(c.target_session_attrs.libpq_name(), "read-write");
+        assert_eq!(c.target_session_attrs.name(), "read-write");
     }
 
     #[test]

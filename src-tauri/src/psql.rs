@@ -108,8 +108,9 @@ async fn run_with_binary(
     }
 
     // Only set when needed: psql older than 10 does not know the variable, and older than 14 only knows any and read-write.
-    if conn.target_session_attrs != TargetSessionAttrs::Any {
-        command.env("PGTARGETSESSIONATTRS", conn.target_session_attrs.libpq_name());
+    // prefer-primary is not a libpq mode: execute has already picked the host for it.
+    if matches!(conn.target_session_attrs, TargetSessionAttrs::ReadWrite | TargetSessionAttrs::ReadOnly) {
+        command.env("PGTARGETSESSIONATTRS", conn.target_session_attrs.name());
     }
 
     // The connection's own settings still apply (a script can switch them off again).
@@ -175,6 +176,21 @@ fn libpq_host_and_port(conn: &ConnectionParams) -> Result<(String, String), Stri
     Ok((hosts.hosts.join(","), ports.join(",")))
 }
 
+/// libpq has no prefer-primary, so for a host list the host is picked here and psql gets only that one.
+async fn pick_host(conn: &ConnectionParams, password: &str) -> Result<Option<ConnectionParams>, String> {
+    if conn.target_session_attrs != TargetSessionAttrs::PreferPrimary || conn.pg_hosts()?.hosts.len() < 2 {
+        return Ok(None);
+    }
+    client_cert::renew_if_expired(conn).await?;
+    let (_, _, (host, port)) = crate::postgres::open_client_at(conn, password).await?;
+    Ok(Some(ConnectionParams {
+        host,
+        port: port.to_string(),
+        target_session_attrs: TargetSessionAttrs::Any,
+        ..conn.clone()
+    }))
+}
+
 /// `custom_path`: the binary chosen in Settings. When set it is the only one tried.
 pub async fn execute(
     conn: &ConnectionParams,
@@ -185,6 +201,11 @@ pub async fn execute(
 ) -> Result<String, PsqlError> {
     let outcome = guard
         .run(async {
+            let picked = match pick_host(conn, password).await {
+                Ok(picked) => picked,
+                Err(message) => return Ok(Err(PsqlError::Failed(message))),
+            };
+            let conn = picked.as_ref().unwrap_or(conn);
             let mut tried = Vec::new();
             let candidates = match custom_path.map(str::trim).filter(|p| !p.is_empty()) {
                 Some(path) => vec![path.to_string()],
@@ -273,6 +294,8 @@ mod integration_tests {
         assert!(out.contains("in_recovery=false"), "{out}");
         let out = run(&c("any"), sql).await.unwrap();
         assert!(out.contains("in_recovery=true"), "{out}");
+        let out = run(&c("prefer-primary"), sql).await.unwrap();
+        assert!(out.contains("in_recovery=false"), "{out}");
     }
 
     #[tokio::test]

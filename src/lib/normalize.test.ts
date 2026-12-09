@@ -144,12 +144,13 @@ describe("normalizeConnection", () => {
       expect(normalizeConnection({ use_default_certs: "yes" })!.connection.use_default_certs).toBe(false);
     });
 
-    test("target session: libpq names kept, anything else (or nothing, on old saves) is any", () => {
+    test("target session: known names kept, anything else (or nothing, on old saves) prefers the primary", () => {
       expect(normalizeConnection({ host: "a,b", target_session_attrs: "read-write" })!.connection).toMatchObject({ host: "a,b", target_session_attrs: "read-write" });
       expect(normalizeConnection({ target_session_attrs: "read-only" })!.connection.target_session_attrs).toBe("read-only");
-      expect(normalizeConnection({ target_session_attrs: "primary" })!.connection.target_session_attrs).toBe("any");
-      expect(normalizeConnection({ target_session_attrs: 1 })!.connection.target_session_attrs).toBe("any");
-      expect(normalizeConnection({ host: "h" })!.connection.target_session_attrs).toBe("any");
+      expect(normalizeConnection({ target_session_attrs: "any" })!.connection.target_session_attrs).toBe("any");
+      expect(normalizeConnection({ target_session_attrs: "primary" })!.connection.target_session_attrs).toBe("prefer-primary");
+      expect(normalizeConnection({ target_session_attrs: 1 })!.connection.target_session_attrs).toBe("prefer-primary");
+      expect(normalizeConnection({ host: "h" })!.connection.target_session_attrs).toBe("prefer-primary");
     });
 
     test("explicit ssl_mode wins over host scheme", () => {
@@ -638,7 +639,7 @@ describe("normalizeBackup", () => {
       ssl_cert: "",
       ssl_key: "",
       use_default_certs: false,
-      target_session_attrs: "any",
+      target_session_attrs: "prefer-primary",
       sasl_mechanism: "scram-sha-512",
     });
     expect(b.results.ch![0]!.rows).toEqual([[null, '{"c":1}']]);

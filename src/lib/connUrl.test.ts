@@ -99,12 +99,15 @@ describe("formatConnectionUrl", () => {
       formatConnectionUrl({ db_type: "postgres", host: "h", port: "6433", database: "d", username: "u", ssl_mode: "verify-ca", ssl_root_cert: "/c/root.pem", ssl_cert: "", ssl_key: "/c/k.pem" }),
     ).toBe("postgresql://u@h:6433/d?sslmode=verify-ca&sslrootcert=%2Fc%2Froot.pem&sslkey=%2Fc%2Fk.pem");
   });
-  test("host list: every host gets its port, target session only when not any", () => {
+  test("host list: every host gets its port, target session unless it is prefer-primary", () => {
     const base = { db_type: "postgres", database: "d", username: "u", ssl_mode: "require" } as const;
     const url = formatConnectionUrl({ ...base, host: "a, b,c", port: "6433", target_session_attrs: "read-write" });
     expect(url).toBe("postgresql://u@a:6433,b:6433,c:6433/d?sslmode=require&target_session_attrs=read-write");
     expect(parseConnectionUrl(url)).toMatchObject({ host: "a,b,c", port: "6433", target_session_attrs: "read-write" });
-    expect(formatConnectionUrl({ ...base, host: "a,::1", port: "1,2", target_session_attrs: "any" })).toBe("postgresql://u@a:1,[::1]:2/d?sslmode=require");
+    expect(formatConnectionUrl({ ...base, host: "a,::1", port: "1,2", target_session_attrs: "prefer-primary" })).toBe("postgresql://u@a:1,[::1]:2/d?sslmode=require");
+    const any = formatConnectionUrl({ ...base, host: "a,b", port: "1", target_session_attrs: "any" });
+    expect(any).toBe("postgresql://u@a:1,b:1/d?sslmode=require&target_session_attrs=any");
+    expect(parseConnectionUrl(any)?.target_session_attrs).toBe("any");
   });
 });
 

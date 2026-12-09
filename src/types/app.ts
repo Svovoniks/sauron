@@ -20,13 +20,15 @@ export const SASL_MECHANISMS: { value: SaslMechanism; label: string }[] = [
 export type SslMode = "disable" | "prefer" | "require" | "verify-ca" | "verify";
 
 /**
- * Postgres only, libpq's target_session_attrs: which node of a multi-host list to keep.
+ * Postgres only, libpq's target_session_attrs plus prefer-primary: which node of a multi-host list to keep.
+ * prefer-primary: the first host that accepts writes, else the first replica that answers (not a libpq mode)
  * any: the first host that accepts the connection (primary or replica)
  * read-write: the first host that accepts writes (the primary)
  * read-only: the first host that only allows reads (a replica)
  */
-export type TargetSessionAttrs = "any" | "read-write" | "read-only";
-export const TARGET_SESSION_ATTRS: readonly TargetSessionAttrs[] = ["any", "read-write", "read-only"];
+export type TargetSessionAttrs = "prefer-primary" | "any" | "read-write" | "read-only";
+export const TARGET_SESSION_ATTRS: readonly TargetSessionAttrs[] = ["prefer-primary", "any", "read-write", "read-only"];
+export const DEFAULT_TARGET_SESSION_ATTRS: TargetSessionAttrs = "prefer-primary";
 
 /** What a connection is used for; "prod" turns on the production guard and the red markers. */
 export type Env = "" | "local" | "staging" | "prod";
@@ -216,7 +218,7 @@ export const emptyDraft = (defaults: Partial<DraftDefaults> = {}): ConnectionDra
   ssl_cert: "",
   ssl_key: "",
   use_default_certs: defaults.useDefaultCerts ?? false,
-  target_session_attrs: "any",
+  target_session_attrs: DEFAULT_TARGET_SESSION_ATTRS,
   sasl_mechanism: "scram-sha-512",
   password: "",
 });

@@ -52,9 +52,14 @@ const SSL_HINT: Record<SslMode, string> = {
 };
 
 const TARGET_OPTIONS: { value: TargetSessionAttrs; label: string; hint: string }[] = [
+  {
+    value: "prefer-primary",
+    label: "Primary, else replica",
+    hint: "The first host that accepts writes. When none does (the primary is down or a failover is under way), the first replica that answers, so reads keep working.",
+  },
+  { value: "read-write", label: "Primary only", hint: "The first host that accepts writes. Fails when there is none, so queries never land on a replica." },
+  { value: "read-only", label: "Replica only", hint: "The first host that only allows reads. Keeps queries off the primary." },
   { value: "any", label: "Any node", hint: "The first host that answers, primary or replica." },
-  { value: "read-write", label: "Primary (read-write)", hint: "The first host that accepts writes. Skips replicas, so writes keep working after a failover." },
-  { value: "read-only", label: "Replica (read-only)", hint: "The first host that only allows reads. Keeps queries off the primary." },
 ];
 
 type CertField = "ssl_root_cert" | "ssl_cert" | "ssl_key";

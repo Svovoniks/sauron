@@ -129,7 +129,8 @@ export function formatConnectionUrl(
   if (c.db_type === "postgres") {
     const mode = c.ssl_mode === "verify" ? "verify-full" : c.ssl_mode;
     const certs = CERT_PARAMS.filter(([, field]) => c[field]).map(([param, field]) => `&${param}=${encodeURIComponent(c[field] ?? "")}`).join("");
-    const target = c.target_session_attrs && c.target_session_attrs !== "any" ? `&target_session_attrs=${c.target_session_attrs}` : "";
+    // prefer-primary is not a libpq value and is what a URL without the parameter imports as; any is written out so it survives.
+    const target = c.target_session_attrs && c.target_session_attrs !== "prefer-primary" ? `&target_session_attrs=${c.target_session_attrs}` : "";
     return `postgresql://${user}${hostList}${db}?sslmode=${mode}${certs}${target}`;
   }
   return `${c.ssl_mode === "disable" ? "http" : "https"}://${user}${bracketed(c.host)}:${c.port}${db}`;

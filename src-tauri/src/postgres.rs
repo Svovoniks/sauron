@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::error::{ErrorPosition, SqlState};
@@ -13,42 +15,59 @@ use crate::model::{
 
 const CURSOR_NAME: &str = "sauron_cursor";
 
+/// Built connectors live this long: importing a client key takes about 80 ms on macOS and runs one at a time,
+/// which every member of a connection group would otherwise pay on each run.
+const TLS_CACHE_TTL: Duration = Duration::from_secs(600);
+
+type TlsCache = HashMap<(SslMode, client_cert::Material), (Instant, MakeTlsConnector)>;
+
+fn tls_cache() -> MutexGuard<'static, TlsCache> {
+    static CACHE: OnceLock<Mutex<TlsCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A connector for the connection's TLS mode and certificate files, reused while their contents stay the same.
 pub fn tls_connector(conn: &ConnectionParams) -> Result<MakeTlsConnector, String> {
+    let key = (conn.ssl_mode, client_cert::material(conn)?);
+    // Held while building, so connections that start together import the client key once.
+    let mut cache = tls_cache();
+    if !client_cert::imported_keys_intact() {
+        cache.clear();
+    }
+    cache.retain(|_, (built, _)| built.elapsed() < TLS_CACHE_TTL);
+    if let Some((_, tls)) = cache.get(&key) {
+        return Ok(tls.clone());
+    }
+    let tls = build_tls_connector(key.0, &key.1)?;
+    cache.insert(key, (Instant::now(), tls.clone()));
+    Ok(tls)
+}
+
+fn build_tls_connector(ssl_mode: SslMode, material: &client_cert::Material) -> Result<MakeTlsConnector, String> {
     let mut builder = native_tls::TlsConnector::builder();
-    match conn.ssl_mode {
+    match ssl_mode {
         SslMode::Verify => {}
         SslMode::VerifyCa => {
             builder.danger_accept_invalid_hostnames(true);
         }
-        // Same semantics as libpq's `require`: encrypt, but do not validate the certificate.
+        // Same semantics as libpq's require: encrypt, but do not validate the certificate.
         SslMode::Disable | SslMode::Prefer | SslMode::Require => {
             builder
                 .danger_accept_invalid_certs(true)
                 .danger_accept_invalid_hostnames(true);
         }
     }
-    client_cert::configure(&mut builder, conn)?;
+    client_cert::configure(&mut builder, material)?;
     let connector = builder.build().map_err(|e| e.to_string())?;
     Ok(MakeTlsConnector::new(connector))
 }
 
-pub fn build_config(conn: &ConnectionParams, password: &str) -> Result<Config, String> {
+/// Login settings for one host of the connection's host list.
+pub fn host_config(conn: &ConnectionParams, password: &str, host: &str, port: u16) -> Config {
     let mut cfg = Config::new();
-    // Several hosts work like libpq: tried in order, the first that accepts the connection and
-    // matches target_session_attrs wins. TLS checks each host against its own name.
-    let hosts = conn.pg_hosts()?;
-    for host in &hosts.hosts {
-        cfg.host(*host);
-    }
-    for port in &hosts.ports {
-        cfg.port(*port);
-    }
-    cfg.target_session_attrs(match conn.target_session_attrs {
-        TargetSessionAttrs::Any => tokio_postgres::config::TargetSessionAttrs::Any,
-        TargetSessionAttrs::ReadWrite => tokio_postgres::config::TargetSessionAttrs::ReadWrite,
-        TargetSessionAttrs::ReadOnly => tokio_postgres::config::TargetSessionAttrs::ReadOnly,
-    });
-    cfg.application_name("sauron")
+    cfg.host(host)
+        .port(port)
+        .application_name("sauron")
         .connect_timeout(Duration::from_secs(10))
         .keepalives(true);
     if !conn.username.trim().is_empty() {
@@ -65,7 +84,28 @@ pub fn build_config(conn: &ConnectionParams, password: &str) -> Result<Config, S
         SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
         SslMode::Require | SslMode::VerifyCa | SslMode::Verify => tokio_postgres::config::SslMode::Require,
     });
-    Ok(cfg)
+    cfg
+}
+
+/// Per host list and target session, the host that matched last time. It is tried first, so a list whose
+/// primary is not listed first does not log in to the replicas before it on every query.
+fn last_match() -> MutexGuard<'static, HashMap<String, (String, u16)>> {
+    static LAST: OnceLock<Mutex<HashMap<String, (String, u16)>>> = OnceLock::new();
+    LAST.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn host_list_key(conn: &ConnectionParams) -> String {
+    format!("{}|{}|{}", conn.host.trim(), conn.port.trim(), conn.target_session_attrs.name())
+}
+
+/// The hosts in list order, with the one that matched last time moved to the front.
+fn host_order(endpoints: &[(&str, u16)], last: Option<&(String, u16)>) -> Vec<(String, u16)> {
+    let mut order: Vec<(String, u16)> = endpoints.iter().map(|(host, port)| (host.to_string(), *port)).collect();
+    if let Some(at) = last.and_then(|last| order.iter().position(|e| e == last)) {
+        let remembered = order.remove(at);
+        order.insert(0, remembered);
+    }
+    order
 }
 
 pub async fn execute(
@@ -102,7 +142,7 @@ pub async fn connect_session(
     guard: &Guard<'_>,
 ) -> Result<Client, String> {
     // A bad host or port is reported before a certificate renewal is started for nothing.
-    build_config(conn, password)?;
+    conn.pg_hosts()?;
     client_cert::renew_if_expired(conn).await?;
     let (client, tls) = open_client(conn, password).await?;
     guard.set_killer(Killer::Postgres {
@@ -130,22 +170,93 @@ pub async fn connect_session(
 /// renewal, no cancel registration and none of the session settings (the connection test uses it to
 /// look at each host of a list on its own).
 pub async fn open_client(conn: &ConnectionParams, password: &str) -> Result<(Client, MakeTlsConnector), String> {
-    let mut cfg = build_config(conn, password)?;
-    let tls = tls_connector(conn)?;
+    let (client, tls, _) = open_client_at(conn, password).await?;
+    Ok((client, tls))
+}
 
+/// open_client that also returns the host of the list it kept. Hosts are tried one by one like libpq does,
+/// starting with the one that matched last time.
+pub async fn open_client_at(
+    conn: &ConnectionParams,
+    password: &str,
+) -> Result<(Client, MakeTlsConnector, (String, u16)), String> {
+    let hosts = conn.pg_hosts()?;
+    let endpoints = hosts.endpoints();
+    let tls = tls_connector(conn)?;
+    let target = conn.target_session_attrs;
+    // prefer-primary keeps a lone host whatever its role, so asking would only cost a round trip.
+    let check_role = match target {
+        TargetSessionAttrs::Any => false,
+        TargetSessionAttrs::PreferPrimary => endpoints.len() > 1,
+        TargetSessionAttrs::ReadWrite | TargetSessionAttrs::ReadOnly => true,
+    };
+    let key = host_list_key(conn);
+    let remembered = if check_role { last_match().get(&key).cloned() } else { None };
+
+    let mut fallback = None;
+    let mut last_error = String::new();
+    for (host, port) in host_order(&endpoints, remembered.as_ref()) {
+        let label = |message: String| if endpoints.len() > 1 { format!("{host}:{port}: {message}") } else { message };
+        let client = match connect_host(conn, password, &host, port, &tls).await {
+            Ok(client) => client,
+            Err(message) => {
+                last_error = label(message);
+                continue;
+            }
+        };
+        if !check_role {
+            return Ok((client, tls, (host, port)));
+        }
+        match session_read_only(&client).await {
+            Ok(read_only) if target.wants(read_only) => {
+                last_match().insert(key, (host.clone(), port));
+                return Ok((client, tls, (host, port)));
+            }
+            Ok(read_only) => {
+                last_error = label(if read_only { "database does not allow writes" } else { "database is not read-only" }.to_string());
+                if target == TargetSessionAttrs::PreferPrimary && fallback.is_none() {
+                    fallback = Some((client, (host, port)));
+                }
+            }
+            Err(message) => last_error = label(message),
+        }
+    }
+    if let Some((client, at)) = fallback {
+        return Ok((client, tls, at));
+    }
+    if endpoints.len() < 2 {
+        return Err(last_error);
+    }
+    let wanted = match target {
+        TargetSessionAttrs::Any | TargetSessionAttrs::PreferPrimary => String::new(),
+        other => format!(" as a {} session", other.name()),
+    };
+    Err(format!("None of the {} hosts accepted the connection{wanted}. Last error: {last_error}", endpoints.len()))
+}
+
+async fn connect_host(
+    conn: &ConnectionParams,
+    password: &str,
+    host: &str,
+    port: u16,
+    tls: &MakeTlsConnector,
+) -> Result<Client, String> {
+    let mut cfg = host_config(conn, password, host, port);
     let (client, connection) = match cfg.connect(tls.clone()).await {
         Ok(connected) => connected,
         // libpq's prefer mode also retries without TLS when the server offers it but the handshake then fails
         // (old TLS version, a proxy that accepts SSL but cannot finish it); tokio-postgres only falls back on a plain "no".
         Err(e) if conn.ssl_mode == SslMode::Prefer && tls_attempt_failed(&e) => {
             cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
-            cfg.connect(tls.clone())
-                .await
-                .map_err(|e| describe_connect_error(e, &cfg, conn.target_session_attrs))?
+            cfg.connect(tls.clone()).await.map_err(describe_error)?
         }
         Err(e) => {
             let tls_failed = tls_attempt_failed(&e);
-            let message = describe_connect_error(e, &cfg, conn.target_session_attrs);
+            let message = describe_error(e);
+            if tls_failed {
+                // The next attempt builds a fresh connector in case the cached one went stale.
+                tls_cache().clear();
+            }
             // A handshake that has to sign with the client key fails once the app has been updated under this process.
             return Err(if tls_failed && client_cert::in_use(conn) { crate::executable::explain(message) } else { message });
         }
@@ -153,7 +264,13 @@ pub async fn open_client(conn: &ConnectionParams, password: &str) -> Result<(Cli
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    Ok((client, tls))
+    Ok(client)
+}
+
+/// The value target_session_attrs is decided on, as libpq and tokio-postgres do.
+async fn session_read_only(client: &Client) -> Result<bool, String> {
+    let messages = client.simple_query("SHOW transaction_read_only").await.map_err(describe_error)?;
+    Ok(messages.iter().any(|m| matches!(m, SimpleQueryMessage::Row(row) if row.get(0) == Some("on"))))
 }
 
 /// Run one row-returning statement and return all of it (no row limit; for small catalog queries).
@@ -482,21 +599,6 @@ fn describe_error(error: tokio_postgres::Error) -> String {
     describe_error_ro(error, false)
 }
 
-/// tokio-postgres only returns the error of the last host it tried, so with several hosts say that
-/// none of them was accepted.
-fn describe_connect_error(error: tokio_postgres::Error, cfg: &Config, target: TargetSessionAttrs) -> String {
-    let message = describe_error(error);
-    let count = cfg.get_hosts().len();
-    if count < 2 {
-        return message;
-    }
-    let wanted = match target {
-        TargetSessionAttrs::Any => String::new(),
-        other => format!(" as a {} session", other.libpq_name()),
-    };
-    format!("None of the {count} hosts accepted the connection{wanted}. Last error: {message}")
-}
-
 fn describe_error_ro(error: tokio_postgres::Error, read_only: bool) -> String {
     let Some(db) = error.as_db_error() else {
         // Connection level problems: surface the whole chain, not just "error connecting to server".
@@ -525,7 +627,7 @@ fn describe_error_ro(error: tokio_postgres::Error, read_only: bool) -> String {
         message.push_str(if read_only {
             "\n\nThis connection is read-only. Edit the connection to allow writes."
         } else {
-            "\n\nIf the server is a replica: list every node of the cluster in Host (comma separated) and set Target session to read-write."
+            "\n\nIf the server is a replica: list every node of the cluster in Host (comma separated) and set Target session to Primary, else replica."
         });
     }
     message
@@ -627,47 +729,35 @@ mod tests {
     }
 
     #[test]
-    fn build_config_takes_every_host_and_the_target_session() {
-        use tokio_postgres::config::TargetSessionAttrs as Driver;
-        let cfg = build_config(
-            &params(
-                "pg-node1.staging.example.com, pg-node2.staging.example.com,pg-node3.staging.example.com",
-                "6433",
-                "read-write",
-            ),
-            "",
-        )
-        .unwrap();
-        assert_eq!(
-            tcp_hosts(&cfg),
-            [
-                "pg-node1.staging.example.com",
-                "pg-node2.staging.example.com",
-                "pg-node3.staging.example.com"
-            ]
-        );
-        assert_eq!(cfg.get_ports(), [6433]);
-        assert_eq!(cfg.get_target_session_attrs(), Driver::ReadWrite);
-
-        let cfg = build_config(&params("a,b", "1,2", "read-only"), "").unwrap();
-        assert_eq!(cfg.get_ports(), [1, 2]);
-        assert_eq!(cfg.get_target_session_attrs(), Driver::ReadOnly);
-
-        assert!(build_config(&params("a,b,c", "1,2", "any"), "").is_err());
+    fn hosts_are_tried_in_list_order_with_the_last_match_first() {
+        let endpoints = [("a", 1), ("b", 1), ("c", 2)];
+        let names = |order: Vec<(String, u16)>| order.into_iter().map(|(h, p)| format!("{h}:{p}")).collect::<Vec<_>>();
+        assert_eq!(names(host_order(&endpoints, None)), ["a:1", "b:1", "c:2"]);
+        assert_eq!(names(host_order(&endpoints, Some(&("c".into(), 2)))), ["c:2", "a:1", "b:1"]);
+        // a host no longer in the list is ignored
+        assert_eq!(names(host_order(&endpoints, Some(&("c".into(), 1)))), ["a:1", "b:1", "c:2"]);
+        assert!(params("a,b,c", "1,2", "any").pg_hosts().is_err());
     }
 
     #[test]
-    fn build_config_single_host_is_unchanged() {
-        let c: ConnectionParams = serde_json::from_value(serde_json::json!({
-            "id": "t", "host": " db.local ", "port": "5432", "username": "u", "database": "d", "db_type": "postgres",
-        }))
-        .unwrap();
-        let cfg = build_config(&c, "pw").unwrap();
+    fn host_config_logs_in_to_one_host() {
+        let c = params(" db.local , other", "5432", "read-write");
+        let cfg = host_config(&c, "pw", "db.local", 5432);
         assert_eq!(tcp_hosts(&cfg), ["db.local"]);
         assert_eq!(cfg.get_ports(), [5432]);
         assert_eq!(cfg.get_target_session_attrs(), tokio_postgres::config::TargetSessionAttrs::Any);
         assert_eq!(cfg.get_user(), Some("u"));
         assert_eq!(cfg.get_dbname(), Some("d"));
+    }
+
+    #[test]
+    fn tls_connectors_are_reused() {
+        let c = params("h", "5432", "any");
+        tls_connector(&c).unwrap();
+        let key = (c.ssl_mode, client_cert::material(&c).unwrap());
+        let built = tls_cache().get(&key).map(|(at, _)| *at).expect("the connector should be cached");
+        tls_connector(&c).unwrap();
+        assert_eq!(tls_cache().get(&key).map(|(at, _)| *at), Some(built));
     }
 
     #[test]
@@ -961,6 +1051,9 @@ mod integration_tests {
         assert_eq!(landed(run(&rw, &sql, 1).await.unwrap()), ("false".to_string(), primary.clone()));
         let out = run(&rw, &["create temp table w(a int)", "insert into w values (1)"], 1).await.unwrap();
         assert_eq!(out.message.as_deref(), Some("1 row affected"));
+        // the primary is remembered and tried first next time
+        let remembered = last_match().get(&host_list_key(&rw)).cloned();
+        assert_eq!(remembered, Some(("127.0.0.1".to_string(), primary.parse().unwrap())));
 
         // read-only skips the primary; any keeps the first host that answers, as before
         let ro = conn(&[&primary, &replica], "read-only");
@@ -968,11 +1061,17 @@ mod integration_tests {
         let any = conn(&[&replica, &primary], "any");
         assert_eq!(landed(run(&any, &sql, 1).await.unwrap()), ("true".to_string(), replica.clone()));
         let err = run(&any, &["create temp table nope(a int)"], 1).await.unwrap_err();
-        assert!(err.contains("read-only transaction") && err.contains("Target session to read-write"), "{err}");
+        assert!(err.contains("read-only transaction") && err.contains("Target session to Primary, else replica"), "{err}");
 
         // no node matches: the error says so instead of only showing the last host's complaint
         let err = run(&conn(&[&replica, &replica], "read-write"), &sql, 1).await.unwrap_err();
         assert!(err.starts_with("None of the 2 hosts accepted the connection as a read-write session"), "{err}");
+
+        // prefer-primary skips a replica listed first, and falls back to one when no host accepts writes
+        let preferred = conn(&[&closed, &replica, &primary], "prefer-primary");
+        assert_eq!(landed(run(&preferred, &sql, 1).await.unwrap()), ("false".to_string(), primary.clone()));
+        let only_replicas = conn(&[&closed, &replica, &replica], "prefer-primary");
+        assert_eq!(landed(run(&only_replicas, &sql, 1).await.unwrap()), ("true".to_string(), replica.clone()));
 
         // the connection test looks at every host and names the one that was picked
         let registry = Registry::default();

@@ -13,6 +13,7 @@ import {
   type SavedQuery,
   type SavedResult,
   type SslMode,
+  DEFAULT_TARGET_SESSION_ATTRS,
   TARGET_SESSION_ATTRS,
   type TargetSessionAttrs,
 } from "../types/app";
@@ -87,7 +88,7 @@ export function normalizeConnection(raw: unknown): { connection: Connection; leg
     ssl_cert: str(raw.ssl_cert).trim(),
     ssl_key: str(raw.ssl_key).trim(),
     use_default_certs: raw.use_default_certs === true,
-    target_session_attrs: isTargetSessionAttrs(raw.target_session_attrs) ? raw.target_session_attrs : "any",
+    target_session_attrs: isTargetSessionAttrs(raw.target_session_attrs) ? raw.target_session_attrs : DEFAULT_TARGET_SESSION_ATTRS,
     sasl_mechanism: typeof raw.sasl_mechanism === "string" && SASL.includes(raw.sasl_mechanism) ? (raw.sasl_mechanism as SaslMechanism) : "scram-sha-512",
   };
 

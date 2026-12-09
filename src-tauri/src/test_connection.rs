@@ -174,14 +174,6 @@ impl HostState {
         }
     }
 
-    /// The driver's rule for picking a host.
-    fn matches(&self, target: TargetSessionAttrs) -> bool {
-        match target {
-            TargetSessionAttrs::Any => true,
-            TargetSessionAttrs::ReadWrite => !self.read_only,
-            TargetSessionAttrs::ReadOnly => self.read_only,
-        }
-    }
 }
 
 /// Several hosts: look at each one on its own (reachable? primary or replica?), say which one the
@@ -233,15 +225,22 @@ async fn test_postgres_hosts(
     }
 
     let target = conn.target_session_attrs;
-    let picked = endpoints.iter().zip(&probes).find_map(|((host, port), probe)| match &probe.outcome {
-        Ok(state) if state.matches(target) => Some((format!("{host}:{port}"), state.in_recovery)),
-        _ => None,
-    });
-    let rule = match target {
+    let first = |wanted: &dyn Fn(&HostState) -> bool| {
+        endpoints.iter().zip(&probes).find_map(|((host, port), probe)| match &probe.outcome {
+            Ok(state) if wanted(state) => Some((format!("{host}:{port}"), state.in_recovery)),
+            _ => None,
+        })
+    };
+    let mut picked = first(&|state| target.wants(state.read_only));
+    let mut rule = match target {
         TargetSessionAttrs::Any => "the first host that answers",
-        TargetSessionAttrs::ReadWrite => "the first host that accepts writes",
+        TargetSessionAttrs::PreferPrimary | TargetSessionAttrs::ReadWrite => "the first host that accepts writes",
         TargetSessionAttrs::ReadOnly => "the first read-only host",
     };
+    if picked.is_none() && target == TargetSessionAttrs::PreferPrimary {
+        picked = first(&|_| true);
+        rule = "no host accepts writes, so the first one that answers";
+    }
     if let Some((label, _)) = &picked {
         steps.steps.push(TestStep {
             name: "Pick host".to_string(),
@@ -251,7 +250,7 @@ async fn test_postgres_hosts(
         });
     } else if probes.iter().any(|p| p.outcome.is_ok()) {
         let started = Instant::now();
-        let detail = format!("no host matches target session {} ({rule})", target.libpq_name());
+        let detail = format!("no host matches target session {} ({rule})", target.name());
         return steps.fail("Pick host", detail, started);
     }
 
@@ -298,6 +297,10 @@ async fn probe_host_state(conn: &ConnectionParams, password: &str) -> Result<Hos
         read_only,
         in_recovery,
     })
+}
+
+fn endpoints_listed(conn: &ConnectionParams) -> bool {
+    conn.pg_hosts().is_ok_and(|hosts| hosts.hosts.len() > 1)
 }
 
 /// picked: for a host list, the host the driver should have kept and whether it is a replica.
@@ -362,9 +365,13 @@ async fn test_postgres(
         // The case this exists for: a connection meant for writes that landed on a replica.
         let writes_fail = in_recovery && !conn.read_only && conn.target_session_attrs != TargetSessionAttrs::ReadOnly;
         if writes_fail {
-            detail.push_str(
-                " - writes will fail: list every node of the cluster in Host (comma separated) and set Target session to read-write",
-            );
+            detail.push_str(match conn.target_session_attrs {
+                TargetSessionAttrs::Any => {
+                    " - writes will fail: list every node of the cluster in Host (comma separated) and set Target session to Primary, else replica"
+                }
+                _ if endpoints_listed(conn) => " - writes will fail: no host of the list accepts writes right now",
+                _ => " - writes will fail: list every node of the cluster in Host (comma separated)",
+            });
         }
         steps.steps.push(TestStep {
             name: "Server role".to_string(),

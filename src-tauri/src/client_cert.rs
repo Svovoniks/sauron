@@ -227,26 +227,53 @@ pub fn in_use(conn: &ConnectionParams) -> bool {
     files(conn).is_ok_and(|files| !files.cert.is_empty())
 }
 
-/// Trust the connection's root certificate and present its client certificate, when they are set.
-pub fn configure(builder: &mut TlsConnectorBuilder, conn: &ConnectionParams) -> Result<(), String> {
+/// The contents of a connection's certificate files, each empty when not set. Equal contents build the same
+/// TLS connector, so it is also the key of the connector cache.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Material {
+    root: Vec<u8>,
+    cert: Vec<u8>,
+    /// PKCS#8 DER.
+    key: Vec<u8>,
+}
+
+/// Reads the connection's certificate files and refuses an expired or not yet valid client certificate.
+pub fn material(conn: &ConnectionParams) -> Result<Material, String> {
     let files = files(conn)?;
-    if !files.root.is_empty() {
-        for root in root_certificates(&read("root certificate", &files.root)?)? {
-            builder.add_root_certificate(root);
-        }
-    }
-    match (files.cert.is_empty(), files.key.is_empty()) {
-        (true, true) => {}
+    let root = if files.root.is_empty() { Vec::new() } else { read("root certificate", &files.root)? };
+    let (cert, key) = match (files.cert.is_empty(), files.key.is_empty()) {
+        (true, true) => (Vec::new(), Vec::new()),
         (false, false) => {
             let cert = read("client certificate", &files.cert)?;
             check_dates(&cert, &files.cert, now())?;
-            let key = pkcs8_der(&read("client key", &files.key)?)?;
-            builder.identity(identity(&cert, &key)?);
+            (cert, pkcs8_der(&read("client key", &files.key)?)?)
         }
         (true, false) => return Err("A client key is set but no client certificate".to_string()),
         (false, true) => return Err("A client certificate is set but no client key".to_string()),
+    };
+    Ok(Material { root, cert, key })
+}
+
+/// Trust the root certificate and present the client certificate, when they are set.
+pub fn configure(builder: &mut TlsConnectorBuilder, material: &Material) -> Result<(), String> {
+    if !material.root.is_empty() {
+        for root in root_certificates(&material.root)? {
+            builder.add_root_certificate(root);
+        }
+    }
+    if !material.cert.is_empty() {
+        builder.identity(identity(&material.cert, &material.key)?);
     }
     Ok(())
+}
+
+/// False once the temporary keychain holding imported client keys is gone (macOS cleans up old temp files),
+/// so connectors built before then must not be reused.
+pub fn imported_keys_intact() -> bool {
+    #[cfg(target_os = "macos")]
+    return temp_keychain::intact();
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 /// Fails with a clear message when the client certificate has expired (or is not valid yet), before connecting:
@@ -443,6 +470,10 @@ mod temp_keychain {
             *keychain = folder.as_deref().and_then(find);
         }
         Ok(imported)
+    }
+
+    pub fn intact() -> bool {
+        KEYCHAIN.lock().unwrap_or_else(PoisonError::into_inner).as_deref().is_none_or(Path::exists)
     }
 
     #[cfg(test)]
