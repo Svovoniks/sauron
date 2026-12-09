@@ -163,7 +163,7 @@ export function normalizeGroups(raw: unknown, connectionIds: ReadonlySet<string>
     if (seen.has(id)) id = uuid();
     seen.add(id);
     const members = normalizeList(item.members, normalizeGroupMember).filter((m) => !connectionIds || connectionIds.has(m.connectionId));
-    groups.push({ id, name: str(item.name), members });
+    groups.push({ id, name: str(item.name), description: str(item.description).trim(), members });
   }
   return groups;
 }

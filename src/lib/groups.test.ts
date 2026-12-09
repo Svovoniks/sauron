@@ -59,7 +59,7 @@ describe("labels and validation", () => {
   });
 
   test("problems", () => {
-    const group = (members: GroupMember[], name = "g"): ConnectionGroup => ({ id: "g", name, members });
+    const group = (members: GroupMember[], name = "g"): ConnectionGroup => ({ id: "g", name, description: "", members });
     const connections = [conn("a"), conn("k", "kafka")];
     expect(groupProblem(group([member("a")], " "), connections)).toBe("Give the group a name.");
     expect(groupProblem(group([]), connections)).toBe("Add at least one connection.");

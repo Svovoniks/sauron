@@ -15,7 +15,7 @@ export const emptyPreprocessor = (kind: QueryPreprocessor["kind"]): QueryPreproc
 
 export const newMember = (connectionId: string): GroupMember => ({ id: crypto.randomUUID(), connectionId, label: "", preprocessors: [] });
 
-export const emptyGroup = (): ConnectionGroup => ({ id: "", name: "", members: [] });
+export const emptyGroup = (): ConnectionGroup => ({ id: "", name: "", description: "", members: [] });
 
 /** Connections a group can hold: Kafka has no SQL to run. */
 export const canJoinGroup = (connection: Connection) => connection.db_type !== "kafka";

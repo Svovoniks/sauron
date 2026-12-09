@@ -141,6 +141,7 @@ function seed() {
         {
           id: "all-pg",
           name: "all postgres",
+          description: "Local, staging and the prod replica of the shop database.",
           members: [
             { id: "m1", connectionId: "local", label: "", preprocessors: [] },
             { id: "m2", connectionId: "staging", label: "", preprocessors: [{ kind: "schema", schema: "shop" }] },

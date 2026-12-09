@@ -1,6 +1,7 @@
 import { test, expect, describe } from "bun:test";
 import {
   normalizeBackup,
+  normalizeGroups,
   normalizeConnection,
   normalizeQueriesByScope,
   normalizeResultsByScope,
@@ -227,6 +228,17 @@ describe("normalizeConnection", () => {
 
   test("password is not trimmed", () => {
     expect(normalizeConnection({ password: " p " })!.legacyPassword).toBe(" p ");
+  });
+});
+
+describe("normalizeGroups", () => {
+  test("trims the description and defaults it to empty for groups saved without one", () => {
+    const [withNote, legacy] = normalizeGroups([
+      { id: "a", name: "a", description: "  all shards \n", members: [] },
+      { id: "b", name: "b", members: [] },
+    ], null);
+    expect(withNote.description).toBe("all shards");
+    expect(legacy.description).toBe("");
   });
 });
 

@@ -210,7 +210,7 @@ export function ConnectionTabs(props: ConnectionTabsProps) {
         }}
         onPointerDown={(event) => sort.onPointerDown(event, group.id)}
         style={sort.styleOf(group.id)}
-        title={`Group: ${members.map((c) => c.name || "Unnamed").join(", ") || "no connections"}`}
+        title={`Group: ${members.map((c) => c.name || "Unnamed").join(", ") || "no connections"}${group.description ? `\n${group.description}` : ""}`}
       >
         <button aria-label={`${group.name || "Unnamed"} (group${index < 9 ? `, ${comboText("Mod+" + (index + 1))}` : ""})`} aria-pressed={active} className="conn-tab-main" onClick={() => props.onSelectGroup(group)} type="button">
           <span className={`conn-dot ${groupStatus(group)}`} />

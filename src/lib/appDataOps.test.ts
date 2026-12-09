@@ -148,7 +148,7 @@ describe("backup", () => {
 });
 
 describe("groups", () => {
-  const group = (id: string, ...connectionIds: string[]) => ({ id, name: id, members: connectionIds.map((c) => ({ id: `${id}-${c}`, connectionId: c, label: "", preprocessors: [] })) });
+  const group = (id: string, ...connectionIds: string[]) => ({ id, name: id, description: "", members: connectionIds.map((c) => ({ id: `${id}-${c}`, connectionId: c, label: "", preprocessors: [] })) });
 
   test("deleting a connection removes it from groups; deleting a group keeps its connections", () => {
     let d = upsertConnection(upsertConnection(emptyAppData(), conn("a")), conn("b"));

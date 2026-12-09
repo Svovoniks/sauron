@@ -9,6 +9,9 @@
 //! session is read-only on the server (`default_transaction_read_only` / ClickHouse `readonly`), and on Postgres the
 //! statement runs inside `BEGIN READ ONLY ... ROLLBACK`, which a `set_config(...)` cannot switch off.
 //!
+//! A connection group from the app runs one query on each of its connections at once, after that connection's
+//! preprocessors (search_path or database, text replacements, statements run first), like a group tab does.
+//!
 //! Kafka connections have no SQL: read_messages and send_message take the fields of the app's Kafka form, and
 //! send_message follows the same rule as a SQL write (--allow-writes, and never on read-only or prod connections).
 //!
@@ -21,7 +24,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -29,7 +32,7 @@ use crate::cancel::Registry;
 use crate::model::{ConnectionParams, DbType, StatementOutcome, TargetSessionAttrs};
 use crate::agent_log::{self, Entry, Table};
 use crate::executable::{self, State};
-use crate::{clickhouse, kafka, meta, postgres, secrets};
+use crate::{clickhouse, kafka, meta, postgres, secrets, sql_split};
 
 /// Must match `identifier` in tauri.conf.json: Tauri's app data dir is `<OS data dir>/<identifier>`.
 const APP_IDENTIFIER: &str = "com.svovoniks.sauron";
@@ -75,11 +78,126 @@ impl Saved {
     }
 }
 
+/// A connection group as the app saves it in connections.json.
+#[derive(Deserialize, Clone)]
+struct Group {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    members: Vec<Member>,
+}
+
+impl Group {
+    fn label(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Member {
+    #[serde(default)]
+    connection_id: String,
+    /// Result tab name in the app.
+    #[serde(default)]
+    label: String,
+    /// Kept as JSON so a kind this version does not know is skipped, as the app does.
+    #[serde(default)]
+    preprocessors: Vec<Value>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Preprocessor {
+    Schema {
+        #[serde(default)]
+        schema: String,
+    },
+    Replace {
+        #[serde(default)]
+        find: String,
+        #[serde(default)]
+        replace: String,
+    },
+    Prepend {
+        #[serde(default)]
+        sql: String,
+    },
+}
+
+impl Member {
+    fn preprocessors(&self) -> Vec<Preprocessor> {
+        self.preprocessors.iter().filter_map(|p| serde_json::from_value(p.clone()).ok()).collect()
+    }
+
+    /// The last schema a preprocessor sets, if any.
+    fn schema(&self) -> Option<String> {
+        self.preprocessors().into_iter().rev().find_map(|p| match p {
+            Preprocessor::Schema { schema } if !schema.trim().is_empty() => Some(schema.trim().to_string()),
+            _ => None,
+        })
+    }
+
+    /// The name of the member's result tab in the app.
+    fn label(&self, connection: Option<&Saved>) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_string();
+        }
+        let name = connection.map_or(self.connection_id.as_str(), Saved::label);
+        match self.schema() {
+            Some(schema) => format!("{name} · {schema}"),
+            None => name.to_string(),
+        }
+    }
+}
+
+/// A connection or a group, as named in a tool call.
+enum Target {
+    Connection(Saved),
+    Group(Group),
+}
+
+/// One group member's run: its connection with the preprocessors' overrides and the statements it sends.
+struct Prepared {
+    label: String,
+    saved: Saved,
+    /// Statements run first in the same session; only a failure of one is reported.
+    prefix: Vec<String>,
+    sql: String,
+}
+
+/// The cancel registries of one tools/call: a registry follows one query, and a group runs several at once.
+#[derive(Default)]
+struct Running(Mutex<Vec<Arc<Registry>>>);
+
+impl Running {
+    fn add(&self) -> Arc<Registry> {
+        let registry = Arc::<Registry>::default();
+        self.0.lock().unwrap().push(registry.clone());
+        registry
+    }
+
+    async fn cancel(&self) {
+        let registries = self.0.lock().unwrap().clone();
+        for registry in registries {
+            registry.cancel().await;
+        }
+    }
+}
+
 struct Server {
     data_dir: PathBuf,
     allow_writes: bool,
     /// Running `tools/call` requests by JSON-RPC id, so `notifications/cancelled` can stop them.
-    running: Mutex<HashMap<String, Arc<Registry>>>,
+    running: Mutex<HashMap<String, Arc<Running>>>,
     /// The agent's name from `initialize` (`clientInfo.name`), for the agent log.
     client: Mutex<String>,
 }
@@ -291,16 +409,18 @@ impl Server {
                  Call list_connections first, then list_tables / describe_table to learn the schema, then query. \
                  Run one statement per query call and keep results small with LIMIT. \
                  Kafka connections have no SQL: list_tables lists their topics, describe_table shows a topic's partitions \
-                 and newest messages, read_messages reads messages and send_message sends one. {access}"
+                 and newest messages, read_messages reads messages and send_message sends one. \
+                 list_connections also lists connection groups: query on a group runs the statement on each of its \
+                 connections at once, after that connection's preprocessors, and returns one result per connection. {access}"
             ),
         })
     }
 
     async fn cancel(&self, request_id: Option<&Value>) {
         let Some(request_id) = request_id else { return };
-        let registry = self.running.lock().unwrap().get(&request_id.to_string()).cloned();
-        if let Some(registry) = registry {
-            registry.cancel().await;
+        let running = self.running.lock().unwrap().get(&request_id.to_string()).cloned();
+        if let Some(running) = running {
+            running.cancel().await;
         }
     }
 
@@ -311,14 +431,15 @@ impl Server {
             return Err((-32602, format!("Unknown tool: {name}")));
         }
 
-        let registry = Arc::new(Registry::default());
+        let running = Arc::new(Running::default());
+        let registry = running.add();
         let key = id.to_string();
-        self.running.lock().unwrap().insert(key.clone(), registry.clone());
+        self.running.lock().unwrap().insert(key.clone(), running.clone());
         let started = std::time::Instant::now();
         let mut activity = Activity::default();
         let outcome = match name {
             "list_connections" => self.list_connections().await,
-            "query" => self.query(&args, &registry, &mut activity).await,
+            "query" => self.query(&args, &running, &mut activity).await,
             "list_tables" => self.list_tables(&args, &registry, &mut activity).await,
             "read_messages" => self.read_messages(&args, &registry, &mut activity).await,
             "send_message" => self.send_message(&args, &registry, &mut activity).await,
@@ -363,38 +484,74 @@ impl Server {
         }
     }
 
-    async fn connections(&self) -> Result<Vec<Saved>, String> {
+    /// The saved connections and groups.
+    async fn saved(&self) -> Result<(Vec<Saved>, Vec<Group>), String> {
         let path = self.data_dir.join("connections.json");
         let text = match tokio::fs::read_to_string(&path).await {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], vec![])),
             Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
         };
         let file: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
-        let list = file.get("connections").and_then(Value::as_array).cloned().unwrap_or_default();
-        // A connection the app would also reject (missing fields) is skipped rather than failing the whole list.
-        Ok(list.into_iter().filter_map(|c| serde_json::from_value(c).ok()).collect())
+        // An entry the app would also reject (missing fields) is skipped rather than failing the whole list.
+        let list = |key: &str| file.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let connections = list("connections").into_iter().filter_map(|c| serde_json::from_value(c).ok()).collect();
+        let groups = list("groups").into_iter().filter_map(|g| serde_json::from_value(g).ok()).collect();
+        Ok((connections, groups))
     }
 
-    /// Find a connection by name (case-insensitive) or id.
-    async fn connection(&self, args: &Value) -> Result<Saved, String> {
+    /// Find a connection or group by id or name (case-insensitive); connections win a tie.
+    async fn target(&self, args: &Value) -> Result<(Target, Vec<Saved>), String> {
         let wanted = string_arg(args, "connection")?;
-        let connections = self.connections().await?;
-        connections
-            .iter()
-            .find(|c| c.params.id == wanted)
-            .or_else(|| connections.iter().find(|c| c.name.trim().eq_ignore_ascii_case(wanted.trim())))
-            .cloned()
-            .ok_or_else(|| {
-                let names: Vec<&str> = connections.iter().map(Saved::label).collect();
-                format!("No connection named \"{wanted}\". Saved connections: {}", names.join(", "))
-            })
+        let (connections, groups) = self.saved().await?;
+        let named = |name: &str| name.trim().eq_ignore_ascii_case(wanted.trim());
+        let connection = connections.iter().find(|c| c.params.id == wanted).or_else(|| connections.iter().find(|c| named(&c.name)));
+        if let Some(connection) = connection {
+            return Ok((Target::Connection(connection.clone()), connections));
+        }
+        let group = groups.iter().find(|g| g.id == wanted).or_else(|| groups.iter().find(|g| named(&g.name)));
+        if let Some(group) = group {
+            return Ok((Target::Group(group.clone()), connections));
+        }
+        let mut message = format!(
+            "No connection named \"{wanted}\". Saved connections: {}",
+            connections.iter().map(Saved::label).collect::<Vec<_>>().join(", ")
+        );
+        if !groups.is_empty() {
+            message.push_str(&format!(". Groups: {}", groups.iter().map(Group::label).collect::<Vec<_>>().join(", ")));
+        }
+        Err(message)
+    }
+
+    /// Find a connection by name (case-insensitive) or id; a group is refused, only query runs on one.
+    async fn connection(&self, args: &Value) -> Result<Saved, String> {
+        match self.target(args).await? {
+            (Target::Connection(saved), _) => Ok(saved),
+            (Target::Group(group), connections) => {
+                let members: Vec<String> = group
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let saved = connections.iter().find(|c| c.params.id == m.connection_id);
+                        let name = saved.map_or(m.connection_id.as_str(), Saved::label);
+                        match m.schema() {
+                            Some(schema) => format!("{name} (schema {schema})"),
+                            None => name.to_string(),
+                        }
+                    })
+                    .collect();
+                Err(format!(
+                    "\"{}\" is a connection group: only query runs on a group. Use one of its connections here: {}",
+                    group.label(),
+                    members.join(", ")
+                ))
+            }
+        }
     }
 
     async fn list_connections(&self) -> Result<String, String> {
-        let list: Vec<Value> = self
-            .connections()
-            .await?
+        let (connections, groups) = self.saved().await?;
+        let list: Vec<Value> = connections
             .iter()
             .map(|c| {
                 let mut entry = json!({
@@ -422,26 +579,66 @@ impl Server {
         if list.is_empty() {
             return Ok("No connections are saved. Add one in the Sauron app first.".to_string());
         }
-        Ok(serde_json::to_string_pretty(&list).unwrap_or_default())
+        if groups.is_empty() {
+            return Ok(serde_json::to_string_pretty(&list).unwrap_or_default());
+        }
+        let groups: Vec<Value> = groups
+            .iter()
+            .map(|g| {
+                let members: Vec<Value> = g
+                    .members
+                    .iter()
+                    .map(|m| {
+                        let saved = connections.iter().find(|c| c.params.id == m.connection_id);
+                        let mut entry = json!({
+                            "name": m.label(saved),
+                            "connection": saved.map_or(m.connection_id.as_str(), Saved::label),
+                        });
+                        let preprocessors = m.preprocessors();
+                        if !preprocessors.is_empty() {
+                            entry["preprocessors"] = json!(preprocessors);
+                        }
+                        entry
+                    })
+                    .collect();
+                let mut entry = json!({ "name": g.label(), "id": g.id, "members": members });
+                if !g.description.trim().is_empty() {
+                    entry["description"] = json!(g.description.trim());
+                }
+                entry
+            })
+            .collect();
+        Ok(serde_json::to_string_pretty(&json!({ "connections": list, "groups": groups })).unwrap_or_default())
     }
 
-    async fn query(&self, args: &Value, registry: &Registry, activity: &mut Activity) -> Result<String, String> {
-        let saved = self.connection(args).await?;
-        activity.connection(&saved);
-        if saved.params.db_type == DbType::Kafka {
-            return Err(format!("\"{}\" is a Kafka connection: use read_messages and send_message instead of SQL.", saved.label()));
-        }
+    async fn query(&self, args: &Value, running: &Running, activity: &mut Activity) -> Result<String, String> {
+        let (target, connections) = self.target(args).await?;
         let sql = string_arg(args, "sql")?;
         let sql = sql.trim().trim_end_matches(';').trim_end();
         activity.sql = sql.to_string();
-        if sql.is_empty() {
-            return Err("sql is empty".to_string());
-        }
         let max_rows = args
             .get("max_rows")
             .and_then(Value::as_u64)
             .map_or(DEFAULT_MAX_ROWS, |n| n as usize)
             .clamp(1, MAX_ROWS);
+        let saved = match target {
+            Target::Connection(saved) => saved,
+            Target::Group(group) => {
+                activity.connection_id = group.id.clone();
+                activity.connection_name = group.label().to_string();
+                if sql.is_empty() {
+                    return Err("sql is empty".to_string());
+                }
+                return self.query_group(&group, &connections, sql, max_rows, running, activity).await;
+            }
+        };
+        activity.connection(&saved);
+        if saved.params.db_type == DbType::Kafka {
+            return Err(format!("\"{}\" is a Kafka connection: use read_messages and send_message instead of SQL.", saved.label()));
+        }
+        if sql.is_empty() {
+            return Err("sql is empty".to_string());
+        }
 
         let writable = saved.writable(self.allow_writes);
         if !writable {
@@ -460,8 +657,98 @@ impl Server {
             }
         }
 
-        let outcome = run_sql(&saved, sql, max_rows, writable, registry).await?;
+        let outcome = run_sql(&saved, &[], sql, max_rows, writable, &running.add()).await?;
         reply(outcome, activity)
+    }
+
+    /// Runs sql on every member of the group at once; the reply has one entry per member, in group order.
+    async fn query_group(
+        &self,
+        group: &Group,
+        connections: &[Saved],
+        sql: &str,
+        max_rows: usize,
+        running: &Running,
+        activity: &mut Activity,
+    ) -> Result<String, String> {
+        if group.members.is_empty() {
+            return Err(format!("The group \"{}\" has no connections. Add some in the Sauron app.", group.label()));
+        }
+        let mut prepared = Vec::with_capacity(group.members.len());
+        for (index, member) in group.members.iter().enumerate() {
+            let saved = connections.iter().find(|c| c.params.id == member.connection_id);
+            match saved {
+                None => return Err(format!("Connection {} of the group \"{}\" is no longer saved. Edit the group in the Sauron app.", index + 1, group.label())),
+                Some(saved) if saved.params.db_type == DbType::Kafka => {
+                    return Err(format!("\"{}\" in the group \"{}\" is a Kafka connection, which has no SQL.", saved.label(), group.label()))
+                }
+                Some(saved) => prepared.push(prepare(member, saved, sql)),
+            }
+        }
+
+        // One read-only member refuses the whole write, rather than writing to only some of the connections.
+        let read_only: Vec<&str> = prepared
+            .iter()
+            .filter(|p| !p.saved.writable(self.allow_writes) && !READ_KEYWORDS.contains(&postgres::first_keyword(&p.sql).as_str()))
+            .map(|p| p.label.as_str())
+            .collect();
+        if !read_only.is_empty() {
+            activity.blocked = true;
+            return Err(format!(
+                "Connections of the group \"{}\" are read-only for agents ({}), so only reading statements (SELECT, WITH, SHOW, EXPLAIN, ...) are allowed. {}",
+                group.label(),
+                read_only.join(", "),
+                if self.allow_writes {
+                    "They are marked read-only or prod in the Sauron app."
+                } else {
+                    "Start the MCP server with --allow-writes to allow writes on connections that are not read-only or prod."
+                }
+            ));
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for (index, p) in prepared.into_iter().enumerate() {
+            let registry = running.add();
+            let writable = p.saved.writable(self.allow_writes);
+            tasks.spawn(async move {
+                let outcome = run_sql(&p.saved, &p.prefix, &p.sql, max_rows, writable, &registry).await;
+                (index, p, outcome)
+            });
+        }
+        let mut finished = tasks.join_all().await;
+        finished.sort_by_key(|(index, _, _)| *index);
+
+        let mut failed = 0;
+        let mut truncated = false;
+        let entries: Vec<Value> = finished
+            .into_iter()
+            .map(|(_, p, outcome)| {
+                let mut entry = json!({ "name": p.label, "connection": p.saved.label() });
+                match outcome.and_then(read_outcome) {
+                    Ok(Reply::Rows(rows, _)) => {
+                        truncated |= rows["truncated"] == true;
+                        if let (Some(entry), Value::Object(rows)) = (entry.as_object_mut(), rows) {
+                            entry.extend(rows);
+                        }
+                    }
+                    Ok(Reply::Message(message)) => entry["message"] = json!(message),
+                    Err(error) => {
+                        failed += 1;
+                        entry["error"] = json!(error);
+                    }
+                }
+                entry
+            })
+            .collect();
+        let mut text = Value::Array(entries).to_string();
+        if truncated {
+            text.push_str("\n(more rows exist; raise max_rows or narrow the query)");
+        }
+        if failed == group.members.len() {
+            Err(text)
+        } else {
+            Ok(text)
+        }
     }
 
     async fn list_tables(&self, args: &Value, registry: &Registry, activity: &mut Activity) -> Result<String, String> {
@@ -484,7 +771,7 @@ impl Server {
                      FROM system.tables WHERE database = {database} ORDER BY name"
                 );
                 activity.sql = sql;
-                let outcome = run_sql(&saved, &activity.sql, MAX_ROWS, false, registry).await?;
+                let outcome = run_sql(&saved, &[], &activity.sql, MAX_ROWS, false, registry).await?;
                 reply(outcome, activity)
             }
             DbType::Kafka => {
@@ -511,7 +798,7 @@ impl Server {
                     .collect::<Vec<_>>()
                     .join(".");
                 activity.sql = format!("DESCRIBE TABLE {ident}");
-                let outcome = run_sql(&saved, &activity.sql, MAX_ROWS, false, registry).await?;
+                let outcome = run_sql(&saved, &[], &activity.sql, MAX_ROWS, false, registry).await?;
                 reply(outcome, activity)
             }
             DbType::Kafka => {
@@ -610,8 +897,58 @@ async fn password(connection_id: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?
 }
 
+/// A group member's run, as the app's prepareMember makes it.
+fn prepare(member: &Member, saved: &Saved, sql: &str) -> Prepared {
+    let dialect = saved.params.db_type;
+    let mut saved = saved.clone();
+    let mut prefix = Vec::new();
+    let mut sql = sql.to_string();
+    let preprocessors = member.preprocessors();
+    for p in &preprocessors {
+        match p {
+            Preprocessor::Schema { schema } if !schema.trim().is_empty() => {
+                if dialect == DbType::Clickhouse {
+                    saved.params.database = schema.trim().to_string();
+                } else {
+                    prefix.push(format!("set search_path to {}", search_path_list(schema)));
+                }
+            }
+            Preprocessor::Prepend { sql } => prefix.extend(sql_split::split(sql, dialect)),
+            _ => {}
+        }
+    }
+    for p in &preprocessors {
+        if let Preprocessor::Replace { find, replace } = p {
+            if !find.is_empty() {
+                sql = sql.replace(find.as_str(), replace);
+            }
+        }
+    }
+    let label = member.label(Some(&saved));
+    Prepared { label, saved, prefix, sql }
+}
+
+/// "a, b" becomes "a", "b"; parts already in double quotes are kept as they are.
+fn search_path_list(schema: &str) -> String {
+    schema
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if part.len() >= 2 && part.starts_with('"') && part.ends_with('"') {
+                part.to_string()
+            } else {
+                format!("\"{}\"", part.replace('"', "\"\""))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Runs prefix, then sql, in one session; the outcome of sql, or of the first statement before it that failed.
 async fn run_sql(
     saved: &Saved,
+    prefix: &[String],
     sql: &str,
     max_rows: usize,
     writable: bool,
@@ -621,23 +958,28 @@ async fn run_sql(
     let guard = registry.begin();
     let password = password(&params.id).await?;
     let read_only_transaction = params.db_type == DbType::Postgres && !writable;
-    let statements = if read_only_transaction {
-        vec!["BEGIN READ ONLY".to_string(), sql.to_string(), "ROLLBACK".to_string()]
+    // The prefix runs before BEGIN READ ONLY, so nothing it does can end the transaction the agent's statement runs in.
+    let mut statements = prefix.to_vec();
+    if read_only_transaction {
+        statements.extend(["BEGIN READ ONLY".to_string(), sql.to_string(), "ROLLBACK".to_string()]);
     } else {
-        vec![sql.to_string()]
-    };
+        statements.push(sql.to_string());
+    }
 
     let outcomes = match params.db_type {
         DbType::Postgres => postgres::execute_script(&params, &password, &statements, max_rows, &guard).await?,
         DbType::Clickhouse => clickhouse::execute_script(&params, &password, &statements, max_rows, &guard).await?,
         DbType::Kafka => return Err("Kafka connections have no SQL: use read_messages and send_message.".to_string()),
     };
+    // The prefix and BEGIN READ ONLY only matter when one failed.
+    let hidden = prefix.len() + usize::from(read_only_transaction);
     let mut outcomes = outcomes.into_iter();
-    if read_only_transaction {
-        // BEGIN READ ONLY only matters when it failed.
-        match outcomes.next() {
-            Some(begin) if begin.error.is_some() => return Ok(begin),
-            _ => {}
+    for (index, mut outcome) in outcomes.by_ref().take(hidden).enumerate() {
+        if let Some(error) = &mut outcome.error {
+            if index < prefix.len() {
+                error.message = format!("A statement the group runs first failed: {}\n{}", outcome.sql, error.message);
+            }
+            return Ok(outcome);
         }
     }
     outcomes.next().ok_or_else(|| "The statement did not run".to_string())
@@ -702,8 +1044,30 @@ fn quote_pg_pattern(name: &str) -> String {
     }
 }
 
+/// What one statement returned.
+enum Reply {
+    /// The rows as the agent gets them, and as the agent log keeps them.
+    Rows(Value, Table),
+    Message(String),
+}
+
 /// What the agent gets for one statement: the rows as JSON, or the database error as a tool error.
 fn reply(outcome: StatementOutcome, activity: &mut Activity) -> Result<String, String> {
+    match read_outcome(outcome)? {
+        Reply::Message(message) => Ok(message),
+        Reply::Rows(value, table) => {
+            let mut text = value.to_string();
+            if table.truncated {
+                text.push_str("\n(more rows exist; raise max_rows or narrow the query)");
+            }
+            activity.table = Some(table);
+            Ok(text)
+        }
+    }
+}
+
+/// The rows or message of one statement; its database error as the error.
+fn read_outcome(outcome: StatementOutcome) -> Result<Reply, String> {
     if let Some(error) = outcome.error {
         let mut text = format!("Error: {}", error.message);
         if let Some(code) = error.code {
@@ -715,10 +1079,10 @@ fn reply(outcome: StatementOutcome, activity: &mut Activity) -> Result<String, S
         return Err(text);
     }
     let Some(result) = outcome.result else {
-        return Ok("Statement executed".to_string());
+        return Ok(Reply::Message("Statement executed".to_string()));
     };
     if result.columns.is_empty() {
-        return Ok(result.message.unwrap_or_else(|| "Statement executed".to_string()));
+        return Ok(Reply::Message(result.message.unwrap_or_else(|| "Statement executed".to_string())));
     }
     let columns: Vec<Value> = result.columns.iter().map(|c| json!({ "name": c.name, "type": c.ui_type })).collect();
     let value = json!({
@@ -728,17 +1092,13 @@ fn reply(outcome: StatementOutcome, activity: &mut Activity) -> Result<String, S
         "truncated": result.truncated,
         "elapsed_ms": outcome.elapsed_ms,
     });
-    let mut text = value.to_string();
-    if result.truncated {
-        text.push_str("\n(more rows exist; raise max_rows or narrow the query)");
-    }
-    activity.table = Some(Table {
+    let table = Table {
         columns,
         rows: result.rows,
         truncated: result.truncated,
         message: result.message,
-    });
-    Ok(text)
+    };
+    Ok(Reply::Rows(value, table))
 }
 
 fn string_arg(args: &Value, key: &str) -> Result<String, String> {
@@ -763,7 +1123,7 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "list_connections",
             "title": "List connections",
-            "description": "The database connections saved in Sauron: name, type (postgres / clickhouse), host, database, environment and whether this server lets you write to it.",
+            "description": "The database connections saved in Sauron: name, type (postgres / clickhouse), host, database, environment and whether this server lets you write to it. Also the connection groups, if any: each member is a connection with optional preprocessors (schema: Postgres search_path or ClickHouse database; replace: text replaced in the query; prepend: statements run first).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read_only,
         }),
@@ -798,11 +1158,11 @@ fn tools() -> Vec<Value> {
         json!({
             "name": "query",
             "title": "Run SQL",
-            "description": "Run one SQL statement and return the rows as JSON (columns, rows, truncated). Values are the exact text the database returned; null is SQL NULL. Read-only connections only accept SELECT, WITH, SHOW, EXPLAIN, DESCRIBE and VALUES.",
+            "description": "Run one SQL statement and return the rows as JSON (columns, rows, truncated). Values are the exact text the database returned; null is SQL NULL. Read-only connections only accept SELECT, WITH, SHOW, EXPLAIN, DESCRIBE and VALUES. On a connection group the statement runs on every member at once after its preprocessors, and the reply is a list with one entry per member (name, connection, then its rows, message or error); a write is refused if any member is read-only.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "connection": connection,
+                    "connection": { "type": "string", "description": "Connection or group name (or id) from list_connections" },
                     "sql": { "type": "string", "description": "One SQL statement" },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": format!("Rows to return (default {DEFAULT_MAX_ROWS}, at most {MAX_ROWS})") },
                 },
@@ -938,10 +1298,108 @@ mod tests {
             assert!(activity.sql.contains("\"mode\":\"send\""));
         }
         let mut activity = Activity::default();
-        let sql = s.query(&json!({ "connection": "Bus", "sql": "select 1" }), &registry, &mut activity).await;
+        let sql = s.query(&json!({ "connection": "Bus", "sql": "select 1" }), &Running::default(), &mut activity).await;
         assert!(sql.unwrap_err().contains("Kafka connection"));
         let list: Value = serde_json::from_str(&s.list_connections().await.unwrap()).unwrap();
         assert_eq!(list[0]["type"], "kafka");
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    fn member(value: Value) -> Member {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn group_members_are_prepared_like_the_app_does() {
+        let pg = saved(true, "");
+        let m = member(json!({ "connectionId": "c1", "label": "", "preprocessors": [
+            { "kind": "schema", "schema": "shard_01, Public" },
+            { "kind": "prepend", "sql": "set work_mem = '64MB'; set application_name = 'a;b'" },
+            { "kind": "replace", "find": "orders_v1", "replace": "orders" },
+            { "kind": "unknown" },
+        ] }));
+        let p = prepare(&m, &pg, "select * from orders_v1 join orders_v1 using (id)");
+        assert_eq!(p.label, "Local · shard_01, Public");
+        assert_eq!(p.prefix, ["set search_path to \"shard_01\", \"Public\"", "set work_mem = '64MB'", "set application_name = 'a;b'"]);
+        assert_eq!(p.sql, "select * from orders join orders using (id)");
+        assert_eq!(p.saved.params.database, "d");
+
+        let mut ch = saved(true, "");
+        ch.params.db_type = DbType::Clickhouse;
+        let p = prepare(&member(json!({ "connectionId": "c1", "label": " Events ", "preprocessors": [{ "kind": "schema", "schema": "analytics" }] })), &ch, "select 1");
+        assert_eq!((p.label.as_str(), p.prefix.len(), p.saved.params.database.as_str()), ("Events", 0, "analytics"));
+        assert_eq!(search_path_list("\"My Schema\", a\"b"), "\"My Schema\", \"a\"\"b\"");
+    }
+
+    #[tokio::test]
+    async fn groups_are_listed_and_writes_on_them_follow_every_member() {
+        let s = server(true);
+        std::fs::create_dir_all(&s.data_dir).unwrap();
+        let file = json!({ "version": 1,
+            "connections": [
+                { "id": "c1", "name": "Stg", "host": "127.0.0.1", "port": "1", "username": "u", "database": "d", "db_type": "postgres", "env": "staging" },
+                { "id": "c2", "name": "Prod", "host": "127.0.0.1", "port": "1", "username": "u", "database": "d", "db_type": "postgres", "env": "prod" },
+            ],
+            "groups": [{ "id": "g1", "name": "Orders", "description": " all shards ", "members": [
+                { "id": "m1", "connectionId": "c1", "label": "", "preprocessors": [] },
+                { "id": "m2", "connectionId": "c2", "label": "", "preprocessors": [{ "kind": "schema", "schema": "s2" }] },
+            ] }],
+        });
+        std::fs::write(s.data_dir.join("connections.json"), file.to_string()).unwrap();
+
+        let list: Value = serde_json::from_str(&s.list_connections().await.unwrap()).unwrap();
+        assert_eq!(list["connections"][1]["name"], "Prod");
+        let group = &list["groups"][0];
+        assert_eq!((group["name"].as_str(), group["description"].as_str()), (Some("Orders"), Some("all shards")));
+        assert_eq!(group["members"][1], json!({ "name": "Prod · s2", "connection": "Prod", "preprocessors": [{ "kind": "schema", "schema": "s2" }] }));
+        assert!(group["members"][0].get("preprocessors").is_none());
+
+        let (err, text) = call(&s, "query", json!({ "connection": "orders", "sql": "delete from t" })).await;
+        assert!(err && text.contains("read-only for agents (Prod · s2)"), "{text}");
+        let (err, text) = call(&s, "list_tables", json!({ "connection": "Orders" })).await;
+        assert!(err && text.contains("is a connection group") && text.contains("Prod (schema s2)"), "{text}");
+        let (err, text) = call(&s, "query", json!({ "connection": "nope", "sql": "select 1" })).await;
+        assert!(err && text.ends_with("Groups: Orders"), "{text}");
+
+        let log = agent_log::list(&s.data_dir);
+        let blocked = log.iter().find(|e| e.status == "blocked").unwrap();
+        assert_eq!((blocked.connection_id.as_str(), blocked.connection_name.as_str()), ("g1", "Orders"));
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    /// Reads only: SAURON_TEST_PG_PORT=5432 cargo test mcp::tests::postgres_group
+    #[tokio::test]
+    async fn postgres_group_runs_every_member_with_its_preprocessors() {
+        let Ok(port) = std::env::var("SAURON_TEST_PG_PORT") else { return };
+        let s = server_with("postgres", &port, false);
+        let path = s.data_dir.join("connections.json");
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let id = file["connections"][0]["id"].clone();
+        file["groups"] = json!([{ "id": "g1", "name": "Both", "members": [
+            { "id": "m1", "connectionId": id, "label": "plain", "preprocessors": [] },
+            { "id": "m2", "connectionId": id, "label": "", "preprocessors": [
+                { "kind": "schema", "schema": "pg_catalog" },
+                { "kind": "prepend", "sql": "set application_name = 'sauron-group'; set work_mem = '8MB'" },
+                { "kind": "replace", "find": "'x'", "replace": "'y'" },
+            ] },
+            { "id": "m3", "connectionId": id, "label": "broken", "preprocessors": [{ "kind": "prepend", "sql": "select * from no_such_table_here" }] },
+        ] }]);
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        let sql = "select current_schema() as schema, current_setting('application_name') as app, 'x' as v";
+        let (err, text) = call(&s, "query", json!({ "connection": "Both", "sql": sql })).await;
+        assert!(!err, "{text}");
+        let members: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(members[0]["name"], "plain");
+        assert_eq!(members[0]["rows"][0][2], "x");
+        assert_eq!(members[1]["name"], "Test · pg_catalog");
+        assert_eq!(members[1]["rows"], json!([["pg_catalog", "sauron-group", "y"]]));
+        let error = members[2]["error"].as_str().unwrap();
+        assert!(error.contains("runs first failed") && error.contains("no_such_table_here"), "{error}");
+
+        // The agent's statement still runs in a read-only transaction after the preprocessors.
+        let (err, text) = call(&s, "query", json!({ "connection": "Both", "sql": "select set_config('transaction_read_only', 'off', false)" })).await;
+        assert!(err, "{text}");
         let _ = std::fs::remove_dir_all(&s.data_dir);
     }
 

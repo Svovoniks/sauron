@@ -11,6 +11,7 @@ mod postgres;
 mod psql;
 mod psql_format;
 mod secrets;
+mod sql_split;
 mod storage;
 mod test_connection;
 mod updater;

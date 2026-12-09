@@ -70,13 +70,26 @@ export function GroupModal({ initial, isEditing, connections, onClose, onSave }:
         onSubmit={(event) => {
           event.preventDefault();
           setSubmitted(true);
-          if (!error) onSave({ ...group, name: group.name.trim() });
+          if (!error) onSave({ ...group, name: group.name.trim(), description: group.description.trim() });
         }}
       >
         <p className="field-hint">A query run on the group runs on every connection below at the same time, with one result tab per connection.</p>
         <div className="form-group">
           <label htmlFor="group-name">Group Name</label>
           <input autoCorrect="off" id="group-name" onChange={(e) => setGroup((g) => ({ ...g, name: e.target.value }))} placeholder="e.g. orders, all shards" type="text" value={group.name} />
+        </div>
+        <div className="form-group">
+          <label htmlFor="group-description">
+            Description <span className="optional">(optional)</span>
+          </label>
+          <textarea
+            id="group-description"
+            onChange={(e) => setGroup((g) => ({ ...g, description: e.target.value }))}
+            placeholder="e.g. Every orders shard on prod. Use for counts across shards."
+            rows={3}
+            value={group.description}
+          />
+          <p className="field-hint">Shown when you hover over the group tab, and to AI agents that list your connections over MCP.</p>
         </div>
 
         <div className="form-group">

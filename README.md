@@ -72,6 +72,8 @@ claude mcp add sauron -- /Applications/sauron.app/Contents/MacOS/sauron --mcp
 
 - tools: `list_connections`, `list_tables`, `describe_table`, `query`, and `read_messages` / `send_message` for Kafka
 - agents pick connections by name and never see a password; a connection's description tells them what the database is for
+- `query` also takes a connection group: the statement runs on every connection of the group with its preprocessors, one result
+  per connection; a write is refused when any of them is read-only for agents
 - **read-only** unless you add `--allow-writes`, and connections that are read-only or tagged prod stay read-only even then
 - the **Agent** tab in the sidebar shows every call an agent made and what it got back
 - when the app updates itself, a server the agent keeps running switches to the new version at its next call, without a restart

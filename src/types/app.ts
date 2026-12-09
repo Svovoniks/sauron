@@ -163,6 +163,8 @@ export interface GroupMember {
 export interface ConnectionGroup {
   id: string;
   name: string;
+  /** Optional free-text note about the group, shown to AI agents over MCP. */
+  description: string;
   members: GroupMember[];
 }
 
