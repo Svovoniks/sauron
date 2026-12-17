@@ -123,3 +123,6 @@ bun run dev   # the UI in a browser with a fake backend; add ?demo to the URL fo
     `src-tauri/tauri.conf.json`; make a new pair with `bunx tauri signer generate -w ~/.tauri/sauron-updater.key`
   - `MACOS_CODESIGN_P12` and `MACOS_CODESIGN_P12_PASSWORD` hold the self-signed macOS certificate. Keep the same certificate forever:
     a new one makes macOS treat the app as a different one
+- **release caches:** the Warm release caches workflow builds Rust dependencies on `master` for all four targets.
+  It runs twice a week and when its setup changes. After updating dependencies, run it manually on `master` before
+  tagging to avoid a cold build. Releases can still build from scratch if the cache is missing.

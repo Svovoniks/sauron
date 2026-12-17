@@ -21,46 +21,27 @@ jobs:
           test "${GITHUB_REF_NAME}" = "app-v${npm_version}"
 
   publish-tauri:
-    needs: [check, tag-matches-version]
+    needs: tag-matches-version
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: 'macos-latest' # for Arm based macs (M1 and above).
-            args: '--target aarch64-apple-darwin --config src-tauri/tauri.codesign.conf.json'
-          - platform: 'macos-latest' # for Intel based macs.
-            args: '--target x86_64-apple-darwin --config src-tauri/tauri.codesign.conf.json'
-          - platform: 'ubuntu-22.04'
-            args: ''
-          - platform: 'windows-latest'
-            args: ''
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+          - platform: ubuntu-22.04
+          - platform: windows-latest
 
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/prepare-release
         with:
-          # Those targets are only used on macos runners so it's in an `if` to slightly speed up windows and linux builds.
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-
-      - uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - name: install dependencies (ubuntu only)
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
-
-      - uses: oven-sh/setup-bun@v2
-
-      - name: install frontend dependencies
-        run: bun install --frozen-lockfile
+          target: ${{ matrix.target }}
 
       # Sign the macOS app with a fixed self-signed certificate instead of ad-hoc ("-"). An ad-hoc signature changes with every
       # build, so macOS asks for the keychain password again after each update; a fixed certificate keeps "Always Allow" working.
@@ -99,11 +80,12 @@ jobs:
           # Stays a draft while the platforms upload; publish-release below publishes it once all of them are done.
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          includeUpdaterJson: false
+          args: ${{ matrix.target && format('--target {0} --config src-tauri/tauri.codesign.conf.json', matrix.target) || '' }}
 
   # Publish only after every platform uploaded its assets, so the updater never sees a half-filled release.
   publish-release:
-    needs: publish-tauri
+    needs: [check, publish-tauri]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -123,10 +105,7 @@ jobs:
           test -n "$id" || { echo "no draft release for $TAG"; exit 1; }
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
-      # Every platform build merges itself into latest.json, and the builds run at the same time: a job that read the
-      # file before another one wrote it puts it back without that platform (v0.5.0 lost both macOS entries this way).
-      # The updater only reads latest.json, so it is rebuilt here from the signatures every build uploaded. A missing
-      # platform fails the step and the release stays a draft instead of going out without that platform's updates.
+      # Write latest.json once so concurrent uploads cannot overwrite another platform's entry.
       - name: rebuild latest.json from the uploaded signatures
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

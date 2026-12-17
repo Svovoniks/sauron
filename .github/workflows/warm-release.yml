@@ -1,0 +1,39 @@
+name: Warm release caches
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - .github/actions/prepare-release/action.yml
+      - .github/workflows/warm-release.yml
+  workflow_dispatch:
+  schedule:
+    # GitHub evicts caches after seven days without access.
+    - cron: '17 3 * * 1,4'
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/master'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+          - platform: ubuntu-22.04
+          - platform: windows-latest
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/prepare-release
+        id: prepare
+        with:
+          target: ${{ matrix.target }}
+      - name: compile release dependencies without signing or packaging
+        if: steps.prepare.outputs.cache-hit != 'true'
+        run: bun run tauri build --ci --no-bundle ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
