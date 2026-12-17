@@ -240,9 +240,9 @@ fn mcp_executable() -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// `sauron --mcp [--allow-writes]`: an MCP server on stdin / stdout for AI agents, no window (see `mcp.rs`).
-pub fn run_mcp(allow_writes: bool) -> Result<(), String> {
-    mcp::run(allow_writes)
+/// MCP server on stdin / stdout for AI agents, without a window.
+pub fn run_mcp(allow_writes: bool, allow_unsafe_psql: bool) -> Result<(), String> {
+    mcp::run(allow_writes, allow_unsafe_psql)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

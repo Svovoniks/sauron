@@ -945,7 +945,15 @@ pub async fn execute(
     text: &str,
     guard: &Guard<'_>,
 ) -> Result<MetaOutput, String> {
-    let command = parse(text)?;
+    execute_command(conn, password, parse(text)?, guard).await
+}
+
+pub async fn execute_command(
+    conn: &ConnectionParams,
+    password: &str,
+    command: Command,
+    guard: &Guard<'_>,
+) -> Result<MetaOutput, String> {
     if command == Command::Help {
         return Ok(help());
     }

@@ -29,7 +29,7 @@ pub struct Entry {
     pub tool: String,
     pub connection_id: String,
     pub connection_name: String,
-    /// What ran on the database: the SQL, or the catalog command for list_tables / describe_table.
+    /// SQL, a psql command or a Kafka form.
     pub sql: String,
     pub ms: u64,
     /// "ok", "error" (the database or the tool failed) or "blocked" (refused before it ran, e.g. a write).

@@ -1,9 +1,8 @@
 //! MCP server for AI agents: `sauron --mcp` speaks the Model Context Protocol (JSON-RPC 2.0, one message per line)
 //! over stdin / stdout instead of opening a window.
 //!
-//! It uses the app's saved connections and passwords, so an agent can list the connections, look at their schema
-//! and run queries without ever seeing a password. Everything is read-only unless the server is started with
-//! `--allow-writes`; even then a connection marked read-only or `prod` in the app stays read-only.
+//! Only --allow-writes enables writes on non-prod, writable connections. Adding --allow-unsafe-psql
+//! also grants local shell access, which can expose passwords and bypass connection restrictions.
 //!
 //! Read-only is enforced three times: only reading statements are accepted (SELECT, WITH, SHOW, EXPLAIN, ...), the
 //! session is read-only on the server (`default_transaction_read_only` / ClickHouse `readonly`), and on Postgres the
@@ -32,7 +31,7 @@ use crate::cancel::Registry;
 use crate::model::{ConnectionParams, DbType, StatementOutcome, TargetSessionAttrs};
 use crate::agent_log::{self, Entry, Table};
 use crate::executable::{self, State};
-use crate::{clickhouse, kafka, meta, postgres, secrets, sql_split};
+use crate::{clickhouse, kafka, meta, postgres, psql, secrets, sql_split};
 
 /// Must match `identifier` in tauri.conf.json: Tauri's app data dir is `<OS data dir>/<identifier>`.
 const APP_IDENTIFIER: &str = "com.svovoniks.sauron";
@@ -196,6 +195,7 @@ impl Running {
 struct Server {
     data_dir: PathBuf,
     allow_writes: bool,
+    allow_unsafe_psql: bool,
     /// Running `tools/call` requests by JSON-RPC id, so `notifications/cancelled` can stop them.
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// The agent's name from `initialize` (`clientInfo.name`), for the agent log.
@@ -220,8 +220,10 @@ impl Activity {
     }
 }
 
-/// Entry point for `sauron --mcp [--allow-writes]`.
-pub fn run(allow_writes: bool) -> Result<(), String> {
+pub fn run(allow_writes: bool, allow_unsafe_psql: bool) -> Result<(), String> {
+    if allow_unsafe_psql && !allow_writes {
+        return Err("--allow-unsafe-psql requires --allow-writes because psql can write to the database and run local programs.".into());
+    }
     executable::remember(RESTART);
     let resume = take_resume();
     if resume.is_some() {
@@ -237,6 +239,7 @@ pub fn run(allow_writes: bool) -> Result<(), String> {
     let server = Arc::new(Server {
         data_dir,
         allow_writes,
+        allow_unsafe_psql,
         running: Mutex::default(),
         client: Mutex::new(client.unwrap_or_default()),
     });
@@ -376,7 +379,7 @@ impl Server {
         let result = match method.as_str() {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": tools(self.allow_unsafe_psql) })),
             "tools/call" => self.call(&id, &params).await,
             _ => Err((-32601, format!("Method not found: {method}"))),
         };
@@ -395,7 +398,9 @@ impl Server {
             .iter()
             .find(|v| **v == requested)
             .unwrap_or(&PROTOCOL_VERSIONS[0]);
-        let access = if self.allow_writes {
+        let access = if self.allow_unsafe_psql {
+            "Writes and psql_raw require a writable non-prod connection. Only use psql_raw for trusted input. It can run local programs, expose credentials and reconnect to other databases."
+        } else if self.allow_writes {
             "Writes are allowed on connections that are not read-only and not prod; everything else is read-only."
         } else {
             "All connections are read-only: only SELECT, WITH, SHOW, EXPLAIN and similar statements are accepted."
@@ -407,6 +412,7 @@ impl Server {
             "instructions": format!(
                 "Sauron runs SQL against the Postgres and ClickHouse connections saved in the Sauron app. \
                  Call list_connections first, then list_tables / describe_table to learn the schema, then query. \
+                 For Postgres, use psql for built-in read-only backslash commands. Run \\? to list them. \
                  Run one statement per query call and keep results small with LIMIT. \
                  Kafka connections have no SQL: list_tables lists their topics, describe_table shows a topic's partitions \
                  and newest messages, read_messages reads messages and send_message sends one. \
@@ -427,7 +433,7 @@ impl Server {
     async fn call(&self, id: &Value, params: &Value) -> Result<Value, (i64, String)> {
         let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        if !tools().iter().any(|tool| tool["name"] == name) {
+        if !tools(self.allow_unsafe_psql).iter().any(|tool| tool["name"] == name) {
             return Err((-32602, format!("Unknown tool: {name}")));
         }
 
@@ -441,6 +447,7 @@ impl Server {
             "list_connections" => self.list_connections().await,
             "query" => self.query(&args, &running, &mut activity).await,
             "list_tables" => self.list_tables(&args, &registry, &mut activity).await,
+            "psql" | "psql_raw" => self.psql(&args, name == "psql_raw", &registry, &mut activity).await,
             "read_messages" => self.read_messages(&args, &registry, &mut activity).await,
             "send_message" => self.send_message(&args, &registry, &mut activity).await,
             _ => self.describe_table(&args, &registry, &mut activity).await,
@@ -812,6 +819,38 @@ impl Server {
         }
     }
 
+    async fn psql(&self, args: &Value, raw: bool, registry: &Registry, activity: &mut Activity) -> Result<String, String> {
+        let saved = self.connection(args).await?;
+        activity.connection(&saved);
+        activity.sql = string_arg(args, "command")?;
+        if saved.params.db_type != DbType::Postgres {
+            return Err(format!("\"{}\" is not a Postgres connection.", saved.label()));
+        }
+        if !raw {
+            return run_meta(&saved, &activity.sql, registry).await;
+        }
+        if !saved.writable(self.allow_writes) {
+            activity.blocked = true;
+            return Err(format!("\"{}\" is read-only for agents. Use psql for built-in read-only commands.", saved.label()));
+        }
+
+        let params = session_params(&saved, true);
+        let guard = registry.begin();
+        let password = password(&params.id).await?;
+        let settings = tokio::fs::read(self.data_dir.join("settings.json"))
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let path = settings.as_ref().and_then(|s| s["psqlPath"].as_str());
+        // A statement timeout alone cannot stop a command like \watch.
+        let timeout = std::time::Duration::from_secs(params.timeout_secs);
+        match tokio::time::timeout(timeout, psql::execute(&params, &password, &activity.sql, &guard, path)).await {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(psql::PsqlError::Failed(message) | psql::PsqlError::NotInstalled(message))) => Err(message),
+            Err(_) => Err(format!("psql timed out after {} seconds.", params.timeout_secs)),
+        }
+    }
+
     async fn read_messages(&self, args: &Value, registry: &Registry, activity: &mut Activity) -> Result<String, String> {
         let saved = self.kafka_connection(args).await?;
         activity.connection(&saved);
@@ -1025,10 +1064,11 @@ fn read_form(args: &Value) -> Result<Value, String> {
 }
 
 async fn run_meta(saved: &Saved, command: &str, registry: &Registry) -> Result<String, String> {
+    let command = meta::parse(command)?;
     let params = session_params(saved, false);
     let guard = registry.begin();
-    let password = password(&params.id).await?;
-    meta::execute(&params, &password, command, &guard).await.map(|out| out.text)
+    let password = if command == meta::Command::Help { String::new() } else { password(&params.id).await? };
+    meta::execute_command(&params, &password, command, &guard).await.map(|out| out.text)
 }
 
 /// A table name for a psql pattern: names that need quoting (spaces, upper case) are quoted, the rest kept as typed.
@@ -1116,10 +1156,10 @@ fn optional_arg(args: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn tools() -> Vec<Value> {
+fn tools(allow_unsafe_psql: bool) -> Vec<Value> {
     let read_only = json!({ "readOnlyHint": true, "openWorldHint": false });
     let connection = json!({ "type": "string", "description": "Connection name (or id) from list_connections" });
-    vec![
+    let mut tools = vec![
         json!({
             "name": "list_connections",
             "title": "List connections",
@@ -1152,6 +1192,20 @@ fn tools() -> Vec<Value> {
                     "table": { "type": "string", "description": "Table name, optionally schema.table (Postgres) or database.table (ClickHouse)" },
                 },
                 "required": ["connection", "table"],
+            },
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "psql",
+            "title": "Run a read-only Postgres command",
+            "description": "Run one built-in psql backslash command on a Postgres connection and return plain text. Use \\? for help, \\dt public.* for tables, \\d+ table for details, \\df for functions or \\du for roles. No SQL, shell or file commands.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": connection,
+                    "command": { "type": "string", "description": "One read-only backslash command, e.g. \\dn+" },
+                },
+                "required": ["connection", "command"],
             },
             "annotations": read_only,
         }),
@@ -1224,7 +1278,24 @@ fn tools() -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
         }),
-    ]
+    ];
+    if allow_unsafe_psql {
+        tools.push(json!({
+            "name": "psql_raw",
+            "title": "Run unrestricted psql",
+            "description": "Send trusted input verbatim to the local psql client on a writable non-prod Postgres connection. Can modify data, run shell commands, access files and credentials, and reconnect. Input and output may be logged. Prefer psql for inspection. Check output for SQL errors even on success.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection": connection,
+                    "command": { "type": "string", "description": "psql input, including backslash commands and SQL, optionally multiline" },
+                },
+                "required": ["connection", "command"],
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+        }));
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -1243,6 +1314,7 @@ mod tests {
         Server {
             data_dir: std::env::temp_dir().join(format!("sauron-mcp-test-{}", uuid::Uuid::new_v4())),
             allow_writes,
+            allow_unsafe_psql: false,
             running: Mutex::default(),
             client: Mutex::default(),
         }
@@ -1440,13 +1512,65 @@ mod tests {
         let s = server(false);
         let response = s.handle(json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" })).await.unwrap();
         let names: Vec<&str> = response["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_connections", "list_tables", "describe_table", "query", "read_messages", "send_message"]);
+        assert_eq!(names, ["list_connections", "list_tables", "describe_table", "psql", "query", "read_messages", "send_message"]);
 
         let response = s
             .handle(json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "drop_everything" } }))
             .await
             .unwrap();
         assert_eq!(response["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn raw_psql_needs_a_separate_opt_in() {
+        let mut s = server(true);
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+        let response = s.handle(request.clone()).await.unwrap();
+        assert!(!response["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "psql_raw"));
+        let response = s
+            .handle(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "psql_raw" } }))
+            .await
+            .unwrap();
+        assert_eq!(response["error"]["code"], -32602);
+
+        s.allow_unsafe_psql = true;
+        let response = s.handle(request).await.unwrap();
+        assert!(response["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "psql_raw"));
+    }
+
+    #[tokio::test]
+    async fn psql_keeps_catalog_commands_separate_from_raw_input() {
+        let mut s = server_with("postgres", "1", true);
+        s.allow_unsafe_psql = true;
+        let (err, text) = call(&s, "psql", json!({ "connection": "Test", "command": "\\?" })).await;
+        assert!(!err && text.contains("\\df"), "{text}");
+        for command in ["\\! echo test", "\\i test.sql", "\\dt\nselect 1;"] {
+            let (err, text) = call(&s, "psql", json!({ "connection": "Test", "command": command })).await;
+            assert!(err && (text.contains("not supported") || text.contains("single-line")), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&s.data_dir);
+    }
+
+    #[tokio::test]
+    async fn raw_psql_follows_the_write_rules() {
+        let mut s = server(true);
+        s.allow_unsafe_psql = true;
+        std::fs::create_dir_all(&s.data_dir).unwrap();
+        let file = json!({ "version": 1, "connections": [
+            { "id": "p1", "name": "Reader", "host": "localhost", "port": "1", "username": "u", "database": "d", "db_type": "postgres", "read_only": true },
+            { "id": "p2", "name": "Prod", "host": "localhost", "port": "1", "username": "u", "database": "d", "db_type": "postgres", "env": "prod" },
+            { "id": "c1", "name": "Warehouse", "host": "localhost", "port": "1", "username": "u", "database": "d", "db_type": "clickhouse" },
+        ] });
+        std::fs::write(s.data_dir.join("connections.json"), file.to_string()).unwrap();
+        for name in ["Reader", "Prod"] {
+            let (err, text) = call(&s, "psql_raw", json!({ "connection": name, "command": "\\echo test" })).await;
+            assert!(err && text.contains("read-only for agents"), "{text}");
+        }
+        for tool in ["psql", "psql_raw"] {
+            let (err, text) = call(&s, tool, json!({ "connection": "Warehouse", "command": "\\dt" })).await;
+            assert!(err && text.contains("not a Postgres connection"), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&s.data_dir);
     }
 
     #[tokio::test]
@@ -1534,7 +1658,7 @@ mod tests {
         let Ok(port) = std::env::var("SAURON_TEST_PG_PORT") else { return };
         let table = format!("mcp_test_{}", uuid::Uuid::new_v4().simple());
 
-        let writer = server_with("postgres", &port, true);
+        let mut writer = server_with("postgres", &port, true);
         let (err, text) = call(&writer, "query", json!({ "connection": "Test", "sql": format!("create table {table} (id int primary key, note text)") })).await;
         assert!(!err, "{text}");
         let (err, text) = call(&writer, "query", json!({ "connection": "Test", "sql": format!("insert into {table} values (1, 'a'), (2, null)") })).await;
@@ -1557,6 +1681,13 @@ mod tests {
         assert!(!err && text.contains(&table), "{text}");
         let (err, text) = call(&reader, "describe_table", json!({ "connection": "Test", "table": format!("public.{table}") })).await;
         assert!(!err && text.contains("note") && text.contains("PRIMARY KEY"), "{text}");
+        let (err, text) = call(&reader, "psql", json!({ "connection": "Test", "command": format!("\\dt public.{table}") })).await;
+        assert!(!err && text.contains(&table), "{text}");
+
+        writer.allow_unsafe_psql = true;
+        let command = format!("\\echo raw\nselect count(*) from {table};");
+        let (err, text) = call(&writer, "psql_raw", json!({ "connection": "Test", "command": command })).await;
+        assert!(!err && text.contains("raw") && text.contains('2'), "{text}");
 
         call(&writer, "query", json!({ "connection": "Test", "sql": format!("drop table {table}") })).await;
         let _ = std::fs::remove_dir_all(&writer.data_dir);

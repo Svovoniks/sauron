@@ -183,7 +183,7 @@ export const settingsSections = (version: string): Section[] => [
       { id: "mcpCodex", label: "Add to Codex", desc: "Copies the codex mcp add command.", control: { type: "button", text: "Copy command", action: "copyMcpCodex" } },
       { id: "mcpJson", label: "Add to another agent", desc: "Copies an mcpServers entry for the agent's MCP config file.", control: { type: "button", text: "Copy JSON", action: "copyMcpJson" } },
     ],
-    callout: "Agents never see passwords and only get read access. Add --allow-writes to the command to let them write; connections that are read-only or prod stay read-only.",
+    callout: "Agents get read access by default, including built-in psql commands. Add --allow-writes for writable non-prod connections. Adding --allow-unsafe-psql as well grants shell access and can expose credentials or bypass connection restrictions.",
   },
   {
     id: "shortcuts",

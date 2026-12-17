@@ -4,7 +4,9 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--mcp") {
-        if let Err(e) = sauron_lib::run_mcp(args.iter().any(|a| a == "--allow-writes")) {
+        let allow_writes = args.iter().any(|a| a == "--allow-writes");
+        let allow_unsafe_psql = args.iter().any(|a| a == "--allow-unsafe-psql");
+        if let Err(e) = sauron_lib::run_mcp(allow_writes, allow_unsafe_psql) {
             eprintln!("sauron --mcp: {e}");
             std::process::exit(1);
         }

@@ -4,7 +4,7 @@ import type { Cell, ColumnMeta } from "../types/app";
 import { displayText } from "./kafka";
 
 export type AgentStatus = "ok" | "error" | "blocked";
-export type AgentTool = "query" | "list_tables" | "describe_table" | "list_connections";
+export type AgentTool = "query" | "list_tables" | "describe_table" | "list_connections" | "psql" | "psql_raw";
 
 export interface AgentEntry {
   id: string;
@@ -15,7 +15,7 @@ export interface AgentEntry {
   tool: AgentTool | string;
   connection_id: string;
   connection_name: string;
-  /** What ran: the SQL, or the catalog command of list_tables / describe_table. */
+  /** SQL, a psql command or a Kafka form. */
   sql: string;
   ms: number;
   status: AgentStatus;
@@ -39,6 +39,8 @@ export const TOOL_LABEL: Record<string, string> = {
   query: "query",
   list_tables: "list tables",
   describe_table: "describe",
+  psql: "psql",
+  psql_raw: "raw psql",
   list_connections: "list connections",
   read_messages: "read messages",
   send_message: "send message",

@@ -70,13 +70,26 @@ Settings → AI agents copies the setup command, for example:
 claude mcp add sauron -- /Applications/sauron.app/Contents/MacOS/sauron --mcp
 ```
 
-- tools: `list_connections`, `list_tables`, `describe_table`, `query`, and `read_messages` / `send_message` for Kafka
-- agents pick connections by name and never see a password; a connection's description tells them what the database is for
+- `list_connections` shows saved connection names and descriptions without passwords. Agents can inspect a connection
+  with `list_tables` and `describe_table`, then run SQL with `query`
+- on Postgres, `psql` runs one built-in read-only command such as `\dt public.*`, `\d+ orders` or `\df`. Use `\?` for the
+  full list. This tool works without a local psql installation and stays read-only even with writes enabled
+- Kafka connections support `read_messages` and `send_message`
 - `query` also takes a connection group: the statement runs on every connection of the group with its preprocessors, one result
   per connection; a write is refused when any of them is read-only for agents
 - **read-only** unless you add `--allow-writes`, and connections that are read-only or tagged prod stay read-only even then
 - the **Agent** tab in the sidebar shows every call an agent made and what it got back
 - when the app updates itself, a server the agent keeps running switches to the new version at its next call, without a restart
+
+### Full psql for trusted agents
+
+Start a dedicated server with `sauron --mcp --allow-writes --allow-unsafe-psql` to also expose `psql_raw`.
+It passes the entire `command` string, including multiline SQL and backslash commands, to the local psql client.
+Both tools take a single Postgres `connection` name or ID. The raw tool requires a writable, non-prod starting connection.
+
+**Treat this as granting shell access.** The agent can run programs, read and write files, access credentials and
+reconnect to other databases, bypassing Sauron's connection restrictions. Commands and output can appear in the Agent log.
+Only give these flags to an agent you trust with that access.
 
 ## Your data
 
